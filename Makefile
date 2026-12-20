@@ -188,6 +188,21 @@ else ifneq (,$(findstring webos,$(platform)))
    endif
    HAVE_VULKAN = 0
 
+else ifeq ($(platform), libounce)
+   include $(DEVKITPRO)/libounce/switch2_rules
+   TARGET := $(TARGET_NAME)_libretro_$(platform).elf
+   TARGET_NRO := $(TARGET:.elf=.nro)
+
+   fpic := -fPIC
+   SHARED :=  -shared -Wl,-version-script=link.T -Wl,-no-undefined
+   GLES := 1
+
+   CFLAGS += $(CPPFLAGS) -DHAVE_LIBNX=1
+   INCFLAGS += -I$(DEVKITPRO)/portlibs/switch2/include -I$(LIBNX)/include/
+
+   LDFLAGS += -Wl,-soname,$(TARGET_NRO)
+   HAVE_NEON = 1
+
 # Windows MSVC 2010 x64
 else ifeq ($(platform), windows_msvc2010_x64)
 	CC  = cl.exe
@@ -340,6 +355,10 @@ include $(THEOS_MAKE_PATH)/library.mk
 else
 all: $(TARGET)
 
+ifeq ($(platform), libounce)
+all: $(TARGET_NRO)
+endif
+
 $(TARGET): $(OBJECTS)
 ifeq ($(STATIC_LINKING),1)
 	$(AR) rcs $@ $(OBJECTS)
@@ -348,7 +367,7 @@ else
 endif
 
 clean:
-	rm -f $(OBJECTS) $(TARGET)
+	rm -f $(OBJECTS) $(TARGET) $(TARGET_NRO)
 
 .PHONY: clean
 endif
