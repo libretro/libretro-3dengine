@@ -16,6 +16,8 @@
  */
 
 #include "renderer.h"
+
+#include <math.h>
 #include "math3d.h"
 
 static void render_vec4(float *out, const float *v)
@@ -75,6 +77,49 @@ bool render_get_draw(const struct render_pass *pass, unsigned index,
       draw->count = 0;
    }
    return draw->part < num_parts;
+}
+
+void render_fill_frustum(struct render_frustum *out,
+      const struct render_frame *frame, const struct render_pass *pass)
+{
+   unsigned plane, i;
+   math_matrix_4x4 clip;
+
+   m3d_mul(&clip, &pass->view, &frame->model);
+   m3d_mul(&clip, &pass->proj, &clip);
+   for (plane = 0; plane < 6; plane++)
+   {
+      float side = (plane & 1) ? -1.0f : 1.0f;
+      for (i = 0; i < 4; i++)
+         out->planes[plane][i] = MAT_ELEM_4X4(clip, 3, i)
+            + side * MAT_ELEM_4X4(clip, plane / 2, i);
+   }
+}
+
+/* It is when all of it is on the wrong side of one of the planes. */
+bool render_box_hidden(const struct render_frustum *frustum,
+      const vec3_t center, const vec3_t half)
+{
+   unsigned i;
+
+   for (i = 0; i < 6; i++)
+   {
+      const float *plane = frustum->planes[i];
+      float x            = plane[0] * center[0];
+      float y            = plane[1] * center[1];
+      float z            = plane[2] * center[2];
+      float reach        = (float)fabs(plane[0]) * half[0]
+                         + (float)fabs(plane[1]) * half[1]
+                         + (float)fabs(plane[2]) * half[2];
+      float distance     = x + y + z + plane[3] + reach;
+
+      /* Not by less than what rounding can do */
+      if (     distance < 0.0f
+            && distance < -0.00001f * ((float)fabs(x) + (float)fabs(y)
+               + (float)fabs(z) + (float)fabs(plane[3]) + reach))
+         return true;
+   }
+   return false;
 }
 
 void render_pick_textures(const struct obj_scene *scene,

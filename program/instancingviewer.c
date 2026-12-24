@@ -15,7 +15,6 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -242,15 +241,16 @@ static void cubes_sort_axis(unsigned axis, uint8_t *order)
 
 /* The blocks to draw, the ones that can hide others first. How many there
  * are is returned. */
-static unsigned cubes_pick_blocks(const struct render_pass *pass)
+static unsigned cubes_pick_blocks(const struct render_frame *frame,
+      const struct render_pass *pass)
 {
    uint8_t order[3][GRID_MAX_BLOCKS];
-   math_matrix_4x4 clip;
-   unsigned i, axis, plane;
+   struct render_frustum frustum;
+   unsigned i, axis;
    unsigned count = 0;
    unsigned total = cubes.blocks * cubes.blocks * cubes.blocks;
 
-   m3d_mul(&clip, &pass->proj, &pass->view);
+   render_fill_frustum(&frustum, frame, pass);
    for (axis = 0; axis < 3; axis++)
       cubes_sort_axis(axis, order[axis]);
 
@@ -279,23 +279,7 @@ static unsigned cubes_pick_blocks(const struct render_pass *pass)
             outside   = false;
       }
 
-      /* All of it on the wrong side of one of the frustum's planes */
-      for (plane = 0; plane < 6; plane++)
-      {
-         float side     = (plane & 1) ? -1.0f : 1.0f;
-         float distance = MAT_ELEM_4X4(clip, 3, 3)
-            + side * MAT_ELEM_4X4(clip, plane / 2, 3);
-         for (axis = 0; axis < 3; axis++)
-         {
-            float normal = MAT_ELEM_4X4(clip, 3, axis)
-               + side * MAT_ELEM_4X4(clip, plane / 2, axis);
-            distance    += normal * center[axis]
-               + (float)fabs(normal) * half[axis];
-         }
-         if (distance < 0.0f)
-            break;
-      }
-      if (plane < 6)
+      if (render_box_hidden(&frustum, center, half))
          continue;
 
       draw->part  = PART_BLOCKS + at[0]
@@ -546,7 +530,8 @@ static void instancingviewer_run(void)
       matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
       m3d_mul(&frame.passes[0].proj, &flip, &frame.passes[0].proj);
    }
-   frame.passes[0].num_draws = cubes_pick_blocks(&frame.passes[0]);
+   frame.passes[0].num_draws = cubes_pick_blocks(&frame,
+         &frame.passes[0]);
    matrix_4x4_identity(frame.passes[1].view);
    matrix_4x4_identity(frame.passes[1].proj);
 

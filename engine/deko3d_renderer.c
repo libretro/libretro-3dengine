@@ -167,6 +167,7 @@ static struct
    uint32_t instances;    /* where in vertices_mem */
    unsigned num_textures;
    unsigned num_parts;
+   unsigned max_draws;    /* obj_scene.max_draws */
    bool nearest;          /* obj_scene.nearest */
 } dk_ren;
 
@@ -679,7 +680,11 @@ static bool dk_ren_scene_end(const struct obj_scene *scene)
    free(loaded);
 
    if (ret)
+   {
       dk_ren.num_parts = scene->num_parts;
+      dk_ren.max_draws = scene->max_draws
+         ? scene->max_draws : scene->num_parts;
+   }
    else
       dk_ren_free_scene();
    return ret;
@@ -886,7 +891,7 @@ static bool dk_ren_ensure_image(struct dk_ren_slot *slot, unsigned width,
 /* Empty, and with room for the scene */
 static bool dk_ren_ensure_commands(struct dk_ren_slot *slot)
 {
-   uint64_t size = DK_REN_FRAME_COMMANDS + (uint64_t)dk_ren.num_parts
+   uint64_t size = DK_REN_FRAME_COMMANDS + (uint64_t)dk_ren.max_draws
       * RENDER_MAX_PASSES * DK_REN_PART_COMMANDS;
 
    if (!slot->slot_cmd && !(slot->slot_cmd = dk_ren_cmd_new()))

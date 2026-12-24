@@ -70,8 +70,11 @@ struct obj_scene
    struct obj_texture *textures;
    unsigned num_parts;
    unsigned num_textures;
+   unsigned max_parts;     /* no more than this many */
    unsigned num_vertices;  /* written by obj_scene_build() */
    unsigned max_vertices;  /* room obj_scene_build() needs */
+   unsigned max_draws;     /* the most a render pass will have, 0 if that is
+                            * one for each part */
    bool nearest;           /* textures sampled as they are: the nearest
                             * texel, no mipmaps */
    bool keep_textures;     /* they are the last scene's: a renderer that

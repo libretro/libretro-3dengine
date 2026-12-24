@@ -55,7 +55,7 @@ struct render_pass
    unsigned width;
    unsigned height;
    const struct render_draw *draws; /* borrowed, in the order to draw
-                           * them and no part twice. NULL for every part */
+                           * them. NULL for every part */
    unsigned num_draws;
 };
 
@@ -167,6 +167,20 @@ void render_fill_material(struct render_material *out,
  * the last one. */
 bool render_get_draw(const struct render_pass *pass, unsigned index,
       unsigned num_parts, struct render_draw *draw);
+
+/* What a pass can see, for boxes in the space of the vertices */
+struct render_frustum
+{
+   float planes[6][4];
+};
+
+void render_fill_frustum(struct render_frustum *out,
+      const struct render_frame *frame, const struct render_pass *pass);
+
+/* Whether a box is out of sight. It can miss one that is, never the other
+ * way around. */
+bool render_box_hidden(const struct render_frustum *frustum,
+      const vec3_t center, const vec3_t half);
 
 /* The textures a part samples: its diffuse map, and its ambient map or
  * failing that the diffuse one. An index into the scene's textures,

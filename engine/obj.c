@@ -416,6 +416,7 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
          max_files++;
    }
 
+   scene->max_parts = max_parts;
    scene->parts = (struct obj_part*)calloc(max_parts, sizeof(*scene->parts));
    scene->files = (struct obj_file*)calloc(max_files, sizeof(*scene->files));
    /* Index 0, no vertex in the file's numbering, reads as zeroes. */

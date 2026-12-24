@@ -28,6 +28,39 @@
 #include "../engine/renderer.h"
 #include "../helpers/collision_detection.h"
 
+/* The scene's triangles by this many, in the order of the file. Those not
+ * in view are not drawn. */
+#define CHUNK_TRIANGLES 64
+#define CHUNK_VERTICES  (CHUNK_TRIANGLES * 3)
+/* Out of view between two that are: drawing this much is less work than
+ * another draw */
+#define CHUNK_MAX_GAP   CHUNK_VERTICES
+
+struct viewer_chunk
+{
+   vec3_t chunk_min;        /* once loaded, the center */
+   vec3_t chunk_max;        /* and how far it reaches from there */
+};
+
+struct viewer_range
+{
+   unsigned range_first;
+   unsigned range_count;
+};
+
+/* Made when a scene is loaded, in one piece */
+static struct
+{
+   struct viewer_chunk *scene_chunks;
+   struct viewer_range *scene_parts;
+   struct render_draw *scene_draws; /* scene_max_draws for each pass */
+   unsigned scene_num_chunks;
+   unsigned scene_num_parts;
+   unsigned scene_max_draws;
+   unsigned scene_triangles;        /* so far, while loading */
+   unsigned scene_max_triangles;
+} viewer_scene;
+
 /* An .obj is looked at from outside, an .mtl walked around in: the scene
  * of the .obj next to it. */
 static struct
@@ -233,11 +266,96 @@ static void modelviewer_input(void)
 
 /* ---- loading -------------------------------------------------------- */
 
+static void viewer_scene_free(void)
+{
+   free(viewer_scene.scene_chunks);
+   memset(&viewer_scene, 0, sizeof(viewer_scene));
+}
+
+/* Without memory for it everything is drawn. */
+static void viewer_scene_begin(const struct obj_scene *scene)
+{
+   size_t i, chunks, draws, parts;
+
+   viewer_scene_free();
+   parts  = scene->max_parts;
+   chunks = (scene->max_vertices + CHUNK_VERTICES - 1) / CHUNK_VERTICES;
+   /* A part's draws are as many as the chunks it begins in or goes on in. */
+   draws  = parts + chunks;
+   viewer_scene.scene_chunks = (struct viewer_chunk*)malloc(
+           chunks * sizeof(struct viewer_chunk)
+         + parts  * sizeof(struct viewer_range)
+         + draws  * RENDER_MAX_PASSES * sizeof(struct render_draw));
+   if (!viewer_scene.scene_chunks)
+      return;
+
+   viewer_scene.scene_parts         = (struct viewer_range*)
+      (viewer_scene.scene_chunks + chunks);
+   viewer_scene.scene_draws         = (struct render_draw*)
+      (viewer_scene.scene_parts + parts);
+   viewer_scene.scene_max_draws     = (unsigned)draws;
+   viewer_scene.scene_num_chunks    = (unsigned)chunks;
+   viewer_scene.scene_max_triangles = scene->max_vertices / 3;
+   for (i = 0; i < chunks; i++)
+   {
+      struct viewer_chunk *chunk = &viewer_scene.scene_chunks[i];
+      m3d_set(chunk->chunk_min, 1e38f, 1e38f, 1e38f);
+      m3d_set(chunk->chunk_max, -1e38f, -1e38f, -1e38f);
+   }
+}
+
+static void viewer_scene_end(struct obj_scene *scene)
+{
+   unsigned i, axis;
+
+   if (!viewer_scene.scene_chunks)
+      return;
+   for (i = 0; i < viewer_scene.scene_num_chunks; i++)
+   {
+      struct viewer_chunk *chunk = &viewer_scene.scene_chunks[i];
+      for (axis = 0; axis < 3; axis++)
+      {
+         float lo               = chunk->chunk_min[axis] * 0.5f;
+         float hi               = chunk->chunk_max[axis] * 0.5f;
+         chunk->chunk_min[axis] = lo + hi;
+         chunk->chunk_max[axis] = hi - lo;
+      }
+   }
+   for (i = 0; i < scene->num_parts; i++)
+   {
+      viewer_scene.scene_parts[i].range_first = scene->parts[i].first;
+      viewer_scene.scene_parts[i].range_count = scene->parts[i].count;
+   }
+   viewer_scene.scene_num_parts = scene->num_parts;
+   scene->max_draws             = viewer_scene.scene_max_draws;
+}
+
+static void viewer_chunk_add(struct viewer_chunk *chunk, const vec3_t pos)
+{
+   unsigned i;
+   for (i = 0; i < 3; i++)
+   {
+      if (pos[i] < chunk->chunk_min[i])
+         chunk->chunk_min[i] = pos[i];
+      if (pos[i] > chunk->chunk_max[i])
+         chunk->chunk_max[i] = pos[i];
+   }
+}
+
 static void modelviewer_triangle(void *userdata,
       const vec3_t a, const vec3_t b, const vec3_t c)
 {
    (void)userdata;
-   coll_triangles_push(a, b, c, player_size);
+   if (viewer_scene.scene_triangles < viewer_scene.scene_max_triangles)
+   {
+      struct viewer_chunk *chunk = &viewer_scene.scene_chunks[
+         viewer_scene.scene_triangles++ / CHUNK_TRIANGLES];
+      viewer_chunk_add(chunk, a);
+      viewer_chunk_add(chunk, b);
+      viewer_chunk_add(chunk, c);
+   }
+   if (viewer.walk)
+      coll_triangles_push(a, b, c, player_size);
 }
 
 static bool modelviewer_load_scene(void)
@@ -263,8 +381,9 @@ static bool modelviewer_load_scene(void)
    {
       static const vec3_t once = { 0.0f, 0.0f, 0.0f };
       memcpy(vertices + scene.max_vertices, once, sizeof(once));
-      ret = obj_scene_build(&scene, vertices,
-            viewer.walk ? modelviewer_triangle : NULL, NULL);
+      viewer_scene_begin(&scene);
+      ret = obj_scene_build(&scene, vertices, modelviewer_triangle, NULL);
+      viewer_scene_end(&scene);
       if (ret && viewer.walk)
          coll_triangles_finish();
       ret = active_renderer->scene_end(ret ? &scene : NULL);
@@ -336,9 +455,74 @@ static void modelviewer_load_game(const struct retro_game_info *info)
 static void modelviewer_unload_game(void)
 {
    coll_triangles_free();
+   viewer_scene_free();
 }
 
 /* ---- running -------------------------------------------------------- */
+
+/* Lists what of the scene can be in view, in the order of the file. */
+static void viewer_pick_draws(struct render_frame *frame)
+{
+   unsigned i, j;
+   unsigned index;
+
+   for (index = 0; viewer_scene.scene_chunks && index < frame->num_passes;
+         index++)
+   {
+      struct render_frustum frustum;
+      struct render_pass *pass  = &frame->passes[index];
+      struct render_draw *draws = viewer_scene.scene_draws
+         + index * viewer_scene.scene_max_draws;
+      unsigned count            = 0;
+      unsigned known            = (unsigned)-1; /* the chunk hidden is of */
+      bool hidden               = false;
+
+      render_fill_frustum(&frustum, frame, pass);
+
+      for (i = 0; i < viewer_scene.scene_num_parts; i++)
+      {
+         unsigned first = viewer_scene.scene_parts[i].range_first;
+         unsigned end   = first + viewer_scene.scene_parts[i].range_count;
+         unsigned at    = first;
+         unsigned drawn = first; /* up to where the last draw goes */
+         bool open      = false; /* there is one, of this part */
+
+         while (at < end)
+         {
+            unsigned next;
+            j    = at / CHUNK_VERTICES;
+            next = (j + 1) * CHUNK_VERTICES;
+            if (next > end)
+               next = end;
+
+            if (j != known)
+            {
+               hidden = render_box_hidden(&frustum,
+                     viewer_scene.scene_chunks[j].chunk_min,
+                     viewer_scene.scene_chunks[j].chunk_max);
+               known  = j;
+            }
+
+            if (!hidden)
+            {
+               if (!open || at - drawn > CHUNK_MAX_GAP)
+               {
+                  draws[count].part  = i;
+                  draws[count].first = at - first;
+                  count++;
+                  open               = true;
+               }
+               draws[count - 1].count = next - first - draws[count - 1].first;
+               drawn                  = next;
+            }
+            at = next;
+         }
+      }
+
+      pass->draws     = draws;
+      pass->num_draws = count;
+   }
+}
 
 static void modelviewer_vr_passes(struct render_frame *frame)
 {
@@ -418,6 +602,7 @@ static void modelviewer_run(void)
       frame.num_passes = 1;
    }
 
+   viewer_pick_draws(&frame);
    if (!active_renderer->render(&frame, video_cb))
       video_cb(NULL, frame.width, frame.height, 0); /* dupe the last frame */
 }
