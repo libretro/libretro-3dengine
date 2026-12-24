@@ -252,19 +252,29 @@ static IDirect3DTexture9 *d9_texture_white(void)
 
 /* ---- the scene, with the device held -------------------------------- */
 
-static void d9_free_scene(void)
+static void d9_free_geometry(void)
+{
+   D3D_RELEASE(d9.vertices);
+   D3D_RELEASE(d9.indices);
+   free(d9.parts);
+   d9.parts     = NULL;
+   d9.num_parts = 0;
+}
+
+static void d9_free_textures(void)
 {
    unsigned i;
    for (i = 0; i < d9.num_textures; i++)
       D3D_RELEASE(d9.textures[i]);
-   D3D_RELEASE(d9.vertices);
-   D3D_RELEASE(d9.indices);
    free(d9.textures);
-   free(d9.parts);
    d9.textures     = NULL;
-   d9.parts        = NULL;
    d9.num_textures = 0;
-   d9.num_parts    = 0;
+}
+
+static void d9_free_scene(void)
+{
+   d9_free_geometry();
+   d9_free_textures();
 }
 
 /* Holds the device until d9_scene_end(). */
@@ -277,7 +287,7 @@ static struct obj_vertex *d9_scene_begin(unsigned max_vertices,
    if (!d9.inited)
       return NULL;
    d9.iface->lock_context(d9.iface->handle);
-   d9_free_scene();
+   d9_free_geometry();
    d9.instances = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
 
    if (FAILED(IDirect3DDevice9_CreateVertexBuffer(d9.dev, size,
@@ -313,24 +323,29 @@ static bool d9_create_indices(unsigned count)
    return true;
 }
 
+static bool d9_load_textures(const struct obj_scene *scene)
+{
+   unsigned i;
+
+   for (i = 0; i < scene->num_textures; i++)
+   {
+      char path[PATH_MAX_LENGTH];
+      if (     scene->textures[i].used
+            && obj_texture_path(&scene->textures[i], path, sizeof(path))
+            && !(d9.textures[i] = d9_texture_load(path))
+            && log_cb)
+         log_cb(RETRO_LOG_ERROR, "[D3D9] Failed to load texture: %s\n", path);
+   }
+   return (d9.textures[scene->num_textures] = d9_texture_white()) != NULL;
+}
+
 static bool d9_load_scene(const struct obj_scene *scene, bool *loaded)
 {
    unsigned i, j;
    unsigned num_indices = 0;
 
    for (i = 0; i < scene->num_textures; i++)
-   {
-      char path[PATH_MAX_LENGTH];
-      if (     !scene->textures[i].used
-            || !obj_texture_path(&scene->textures[i], path, sizeof(path)))
-         continue;
-      d9.textures[i] = d9_texture_load(path);
-      loaded[i]      = d9.textures[i] != NULL;
-      if (!loaded[i] && log_cb)
-         log_cb(RETRO_LOG_ERROR, "[D3D9] Failed to load texture: %s\n", path);
-   }
-   if (!(d9.textures[scene->num_textures] = d9_texture_white()))
-      return false;
+      loaded[i] = d9.textures[i] != NULL;
 
    for (i = 0; i < scene->num_parts; i++)
    {
@@ -359,13 +374,19 @@ static bool d9_scene_end(const struct obj_scene *scene)
 {
    bool *loaded = NULL;
    bool ret     = false;
+   bool keep    = scene && scene->keep_textures && d9.textures
+      && d9.num_textures == scene->num_textures + 1;
 
    IDirect3DVertexBuffer9_Unlock(d9.vertices);
 
    if (scene)
    {
-      d9.textures = (IDirect3DTexture9**)
-         calloc(scene->num_textures + 1, sizeof(*d9.textures));
+      if (!keep)
+      {
+         d9_free_textures();
+         d9.textures = (IDirect3DTexture9**)
+            calloc(scene->num_textures + 1, sizeof(*d9.textures));
+      }
       d9.parts    = (struct d9_part*)
          calloc(scene->num_parts, sizeof(*d9.parts));
       loaded      = (bool*)calloc(scene->num_textures + 1, sizeof(*loaded));
@@ -374,7 +395,8 @@ static bool d9_scene_end(const struct obj_scene *scene)
    {
       d9.num_textures = scene->num_textures + 1;
       d9.nearest      = scene->nearest;
-      ret             = d9_load_scene(scene, loaded);
+      ret             = (keep || d9_load_textures(scene))
+         && d9_load_scene(scene, loaded);
    }
    free(loaded);
 

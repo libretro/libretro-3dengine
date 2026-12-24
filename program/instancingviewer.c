@@ -99,6 +99,7 @@ static struct
 
    bool ready;          /* there is a renderer */
    bool update;         /* the cubes changed */
+   bool textured;       /* the renderer has the image */
 } cubes;
 
 static int cubes_clamp(int val, int limit)
@@ -216,13 +217,16 @@ static bool cubes_load_size(unsigned size, bool instanced)
    scene.num_vertices = BACKDROP_VERTS + num_vertices;
    scene.max_vertices = scene.num_vertices;
    scene.nearest      = true;
+   /* Only the cubes change after the first time. */
+   scene.keep_textures = cubes.textured;
 
    if (!(vertices = active_renderer->scene_begin(scene.max_vertices,
                num_instances)))
       return false;
    cubes_build(vertices, (vec3_t*)(vertices + scene.max_vertices), size,
          instanced);
-   return active_renderer->scene_end(&scene);
+   cubes.textured = active_renderer->scene_end(&scene);
+   return cubes.textured;
 }
 
 static void cubes_load(void)
@@ -303,7 +307,8 @@ static void instancingviewer_context_destroy(void)
 
 static void instancingviewer_context_reset(void)
 {
-   cubes.ready = active_renderer->init(environ_cb);
+   cubes.ready    = active_renderer->init(environ_cb);
+   cubes.textured = false;
    if (cubes.ready)
       cubes_load();
    else if (log_cb)

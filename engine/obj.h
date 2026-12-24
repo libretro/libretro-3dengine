@@ -74,6 +74,8 @@ struct obj_scene
    unsigned max_vertices;  /* room obj_scene_build() needs */
    bool nearest;           /* textures sampled as they are: the nearest
                             * texel, no mipmaps */
+   bool keep_textures;     /* they are the last scene's: a renderer that
+                            * still has those need not load them */
 
    /* private */
    struct obj_file *files; /* the .obj, then every .mtl it names */

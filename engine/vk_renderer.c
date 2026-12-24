@@ -979,15 +979,25 @@ static bool vkr_init_samplers(void)
 
 /* ---- the scene ------------------------------------------------------ */
 
-static void vkr_free_scene(void)
+/* First, for the GPU to be done with the textures too */
+static void vkr_free_geometry(void)
 {
-   unsigned i;
-
    vkr_wait_frames();
    vkr_finish_upload(true);
 
    if (vkr.part_pool)
       vkDestroyDescriptorPool(vkr.dev, vkr.part_pool, NULL);
+   vkr_buffer_free(&vkr.vertices);
+   vkr_buffer_free(&vkr.materials);
+   free(vkr.parts);
+   vkr.part_pool = VK_NULL_HANDLE;
+   vkr.parts     = NULL;
+   vkr.num_parts = 0;
+}
+
+static void vkr_free_textures(void)
+{
+   unsigned i;
    for (i = 0; i < vkr.num_textures; i++)
    {
       if (vkr.textures[i].view)
@@ -997,16 +1007,16 @@ static void vkr_free_scene(void)
    }
    if (vkr.textures_mem)
       vkFreeMemory(vkr.dev, vkr.textures_mem, NULL);
-   vkr_buffer_free(&vkr.vertices);
-   vkr_buffer_free(&vkr.materials);
    free(vkr.textures);
-   free(vkr.parts);
-   vkr.part_pool    = VK_NULL_HANDLE;
    vkr.textures_mem = VK_NULL_HANDLE;
    vkr.textures     = NULL;
-   vkr.parts        = NULL;
    vkr.num_textures = 0;
-   vkr.num_parts    = 0;
+}
+
+static void vkr_free_scene(void)
+{
+   vkr_free_geometry();
+   vkr_free_textures();
 }
 
 static struct obj_vertex *vkr_scene_begin(unsigned max_vertices,
@@ -1016,7 +1026,7 @@ static struct obj_vertex *vkr_scene_begin(unsigned max_vertices,
 
    if (!vkr.inited)
       return NULL;
-   vkr_free_scene();
+   vkr_free_geometry();
    vkr.vertices_size = size;
    vkr.instances     = RENDER_SCENE_SIZE(max_vertices, 0);
 
@@ -1237,7 +1247,7 @@ static void vkr_record_texture(VkCommandBuffer cmd,
 
 /* One submit for everything, waited for by nobody: the frames come after
  * it on the queue. */
-static bool vkr_upload_scene(const bool *loaded)
+static bool vkr_upload_scene(void)
 {
    unsigned i;
 
@@ -1268,7 +1278,7 @@ static bool vkr_upload_scene(const bool *loaded)
    }
 
    for (i = 0; i < vkr.num_textures; i++)
-      if (loaded[i])
+      if (vkr.textures[i].staging.buf)
          vkr_record_texture(vkr.upload_cmd, &vkr.textures[i]);
 
    vkEndCommandBuffer(vkr.upload_cmd);
@@ -1370,12 +1380,19 @@ static bool vkr_create_parts(const struct obj_scene *scene,
 static bool vkr_scene_end(const struct obj_scene *scene)
 {
    bool *loaded = NULL;
+   unsigned i;
    bool ret     = false;
+   bool keep    = scene && scene->keep_textures && vkr.textures
+      && vkr.num_textures == scene->num_textures + 1;
 
    if (scene)
    {
-      vkr.textures = (struct vkr_texture*)
-         calloc(scene->num_textures + 1, sizeof(*vkr.textures));
+      if (!keep)
+      {
+         vkr_free_textures();
+         vkr.textures = (struct vkr_texture*)
+            calloc(scene->num_textures + 1, sizeof(*vkr.textures));
+      }
       vkr.parts    = (struct vkr_part*)
          calloc(scene->num_parts, sizeof(*vkr.parts));
       loaded       = (bool*)calloc(scene->num_textures + 1, sizeof(*loaded));
@@ -1385,11 +1402,15 @@ static bool vkr_scene_end(const struct obj_scene *scene)
    {
       vkr.num_textures = scene->num_textures + 1;
       vkr.nearest      = scene->nearest;
-      vkr_load_textures(scene, loaded);
+      if (keep)
+         for (i = 0; i < vkr.num_textures; i++)
+            loaded[i]  = vkr.textures[i].view != VK_NULL_HANDLE;
+      else
+         vkr_load_textures(scene, loaded);
       ret =    loaded[scene->num_textures]
-            && vkr_create_textures(loaded)
+            && (keep || vkr_create_textures(loaded))
             && vkr_create_parts(scene, loaded)
-            && vkr_upload_scene(loaded);
+            && vkr_upload_scene();
    }
    free(loaded);
 

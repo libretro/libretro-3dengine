@@ -327,22 +327,33 @@ static ID3D11ShaderResourceView *d11_texture_white(void)
 
 /* ---- the scene, with the context held ------------------------------- */
 
-static void d11_free_scene(void)
+static void d11_free_geometry(void)
 {
    unsigned i;
-   for (i = 0; i < d11.num_textures; i++)
-      D3D_RELEASE(d11.textures[i]);
    if (d11.parts)
       for (i = 0; i < d11.num_parts; i++)
          D3D_RELEASE(d11.parts[i].material);
    D3D_RELEASE(d11.vertices);
    D3D_RELEASE(d11.vertices_staging);
-   free(d11.textures);
    free(d11.parts);
+   d11.parts     = NULL;
+   d11.num_parts = 0;
+}
+
+static void d11_free_textures(void)
+{
+   unsigned i;
+   for (i = 0; i < d11.num_textures; i++)
+      D3D_RELEASE(d11.textures[i]);
+   free(d11.textures);
    d11.textures     = NULL;
-   d11.parts        = NULL;
    d11.num_textures = 0;
-   d11.num_parts    = 0;
+}
+
+static void d11_free_scene(void)
+{
+   d11_free_geometry();
+   d11_free_textures();
 }
 
 /* Holds the context until d11_scene_end(). */
@@ -355,7 +366,7 @@ static struct obj_vertex *d11_scene_begin(unsigned max_vertices,
    if (!d11.inited)
       return NULL;
    d11_lock();
-   d11_free_scene();
+   d11_free_geometry();
 
    d11.instances        = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
    d11.vertices         = d11_buffer_new(size, D3D11_USAGE_DEFAULT,
@@ -372,23 +383,28 @@ static struct obj_vertex *d11_scene_begin(unsigned max_vertices,
    return NULL;
 }
 
+static bool d11_load_textures(const struct obj_scene *scene)
+{
+   unsigned i;
+
+   for (i = 0; i < scene->num_textures; i++)
+   {
+      char path[PATH_MAX_LENGTH];
+      if (     scene->textures[i].used
+            && obj_texture_path(&scene->textures[i], path, sizeof(path))
+            && !(d11.textures[i] = d11_texture_load(path))
+            && log_cb)
+         log_cb(RETRO_LOG_ERROR, "[D3D11] Failed to load texture: %s\n", path);
+   }
+   return (d11.textures[scene->num_textures] = d11_texture_white()) != NULL;
+}
+
 static bool d11_load_scene(const struct obj_scene *scene, bool *loaded)
 {
    unsigned i, j;
 
    for (i = 0; i < scene->num_textures; i++)
-   {
-      char path[PATH_MAX_LENGTH];
-      if (     !scene->textures[i].used
-            || !obj_texture_path(&scene->textures[i], path, sizeof(path)))
-         continue;
-      d11.textures[i] = d11_texture_load(path);
-      loaded[i]       = d11.textures[i] != NULL;
-      if (!loaded[i] && log_cb)
-         log_cb(RETRO_LOG_ERROR, "[D3D11] Failed to load texture: %s\n", path);
-   }
-   if (!(d11.textures[scene->num_textures] = d11_texture_white()))
-      return false;
+      loaded[i] = d11.textures[i] != NULL;
 
    for (i = 0; i < scene->num_parts; i++)
    {
@@ -417,6 +433,8 @@ static bool d11_scene_end(const struct obj_scene *scene)
 {
    bool *loaded = NULL;
    bool ret     = false;
+   bool keep    = scene && scene->keep_textures && d11.textures
+      && d11.num_textures == scene->num_textures + 1;
 
    ID3D11DeviceContext_Unmap(d11.ctx,
          (ID3D11Resource*)d11.vertices_staging, 0);
@@ -426,8 +444,12 @@ static bool d11_scene_end(const struct obj_scene *scene)
       ID3D11DeviceContext_CopyResource(d11.ctx,
             (ID3D11Resource*)d11.vertices,
             (ID3D11Resource*)d11.vertices_staging);
-      d11.textures = (ID3D11ShaderResourceView**)
-         calloc(scene->num_textures + 1, sizeof(*d11.textures));
+      if (!keep)
+      {
+         d11_free_textures();
+         d11.textures = (ID3D11ShaderResourceView**)
+            calloc(scene->num_textures + 1, sizeof(*d11.textures));
+      }
       d11.parts    = (struct d11_part*)
          calloc(scene->num_parts, sizeof(*d11.parts));
       loaded       = (bool*)calloc(scene->num_textures + 1, sizeof(*loaded));
@@ -439,7 +461,8 @@ static bool d11_scene_end(const struct obj_scene *scene)
       d11.num_textures = scene->num_textures + 1;
       d11.nearest      = scene->nearest;
       d11.num_parts    = scene->num_parts;
-      ret              = d11_load_scene(scene, loaded);
+      ret              = (keep || d11_load_textures(scene))
+         && d11_load_scene(scene, loaded);
    }
    free(loaded);
 

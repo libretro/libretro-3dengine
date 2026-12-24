@@ -209,18 +209,28 @@ static bool gl_mesh_init_programs(void)
    return true;
 }
 
-static void gl_mesh_free_scene(void)
+static void gl_mesh_free_geometry(void)
+{
+   free(gl_mesh.parts);
+   gl_mesh.parts     = NULL;
+   gl_mesh.num_parts = 0;
+}
+
+static void gl_mesh_free_textures(void)
 {
    unsigned i;
    for (i = 0; i < gl_mesh.num_textures; i++)
       if (gl_mesh.textures[i])
          glDeleteTextures(1, &gl_mesh.textures[i]);
    free(gl_mesh.textures);
-   free(gl_mesh.parts);
    gl_mesh.textures     = NULL;
-   gl_mesh.parts        = NULL;
    gl_mesh.num_textures = 0;
-   gl_mesh.num_parts    = 0;
+}
+
+static void gl_mesh_free_scene(void)
+{
+   gl_mesh_free_geometry();
+   gl_mesh_free_textures();
 }
 
 static void gl_mesh_destroy(void)
@@ -269,7 +279,7 @@ static struct obj_vertex *gl_mesh_scene_begin(unsigned max_vertices,
 {
    if (!gl_mesh.inited || (num_instances > 1 && !gl_draw_instanced))
       return NULL;
-   gl_mesh_free_scene();
+   gl_mesh_free_geometry();
    gl_mesh.instances = RENDER_SCENE_SIZE(max_vertices, 0);
    return (struct obj_vertex*)gl_upload_begin(&gl_mesh.upload,
          GL_ARRAY_BUFFER, gl_mesh.vbo,
@@ -281,13 +291,18 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
    unsigned i;
    bool *loaded = NULL;
    bool ret     = gl_upload_end(&gl_mesh.upload) && scene;
+   bool keep    = scene && scene->keep_textures && gl_mesh.textures
+      && gl_mesh.num_textures == scene->num_textures;
 
    glBindBuffer(GL_ARRAY_BUFFER, 0);
+   if (!keep)
+      gl_mesh_free_textures();
    if (!ret)
       return false;
 
-   gl_mesh.textures = (GLuint*)
-      calloc(scene->num_textures + 1, sizeof(*gl_mesh.textures));
+   if (!keep)
+      gl_mesh.textures = (GLuint*)
+         calloc(scene->num_textures + 1, sizeof(*gl_mesh.textures));
    gl_mesh.parts    = (struct gl_mesh_part*)
       calloc(scene->num_parts + 1, sizeof(*gl_mesh.parts));
    loaded           = (bool*)calloc(scene->num_textures + 1, sizeof(*loaded));
@@ -304,7 +319,7 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
    for (i = 0; i < scene->num_textures; i++)
    {
       char path[PATH_MAX_LENGTH];
-      if (     scene->textures[i].used
+      if (     !keep && scene->textures[i].used
             && obj_texture_path(&scene->textures[i], path, sizeof(path)))
          gl_mesh.textures[i] = gl_texture_load(path, !scene->nearest);
       loaded[i] = gl_mesh.textures[i] != 0;

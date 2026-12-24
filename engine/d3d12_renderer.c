@@ -620,26 +620,36 @@ static void d12_record_mipmaps(const struct d12_texture *tex, unsigned *view)
 
 /* ---- the scene ------------------------------------------------------ */
 
-static void d12_free_scene(void)
+/* First, for the GPU to be done with the textures too */
+static void d12_free_geometry(void)
 {
-   unsigned i;
-
    /* Everything submitted uses it. */
    d12_wait(d12.fence_value);
    d12_finish_upload(true);
 
+   D3D_RELEASE(d12.vertices);
+   D3D_RELEASE(d12.materials);
+   free(d12.parts);
+   d12.parts     = NULL;
+   d12.num_parts = 0;
+}
+
+static void d12_free_textures(void)
+{
+   unsigned i;
    for (i = 0; i < d12.num_textures; i++)
       D3D_RELEASE(d12.textures[i].res);
    D3D_RELEASE(d12.textures_heap);
    D3D_RELEASE(d12.view_heap);
-   D3D_RELEASE(d12.vertices);
-   D3D_RELEASE(d12.materials);
    free(d12.textures);
-   free(d12.parts);
    d12.textures     = NULL;
-   d12.parts        = NULL;
    d12.num_textures = 0;
-   d12.num_parts    = 0;
+}
+
+static void d12_free_scene(void)
+{
+   d12_free_geometry();
+   d12_free_textures();
 }
 
 static struct obj_vertex *d12_scene_begin(unsigned max_vertices,
@@ -649,7 +659,7 @@ static struct obj_vertex *d12_scene_begin(unsigned max_vertices,
 
    if (!d12.inited)
       return NULL;
-   d12_free_scene();
+   d12_free_geometry();
    d12.vertices_size   = (UINT)RENDER_SCENE_SIZE(max_vertices, num_instances);
    d12.instances       = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
    d12.vertices        = d12_buffer_new(d12.vertices_size, NULL);
@@ -723,7 +733,7 @@ static bool d12_upload_scene(const struct obj_scene *scene)
    for (i = 0; i < d12.num_textures; i++)
    {
       const struct d12_texture *tex = &d12.textures[i];
-      if (!tex->res)
+      if (!tex->upload)
          continue;
       d12_record_copy(tex);
       if (!tex->compressed && tex->desc.MipLevels > 1)
@@ -743,7 +753,7 @@ static bool d12_upload_scene(const struct obj_scene *scene)
    return d12.uploading;
 }
 
-static bool d12_load_scene(const struct obj_scene *scene, bool *loaded)
+static bool d12_load_textures(const struct obj_scene *scene)
 {
    unsigned i;
    size_t pitch;
@@ -755,8 +765,7 @@ static bool d12_load_scene(const struct obj_scene *scene, bool *loaded)
       if (     !scene->textures[i].used
             || !obj_texture_path(&scene->textures[i], path, sizeof(path)))
          continue;
-      loaded[i] = d12_texture_load(&d12.textures[i], path);
-      if (!loaded[i] && log_cb)
+      if (!d12_texture_load(&d12.textures[i], path) && log_cb)
          log_cb(RETRO_LOG_ERROR, "[D3D12] Failed to load texture: %s\n", path);
    }
    if (!(white = d12_texture_begin(&d12.textures[scene->num_textures], 1, 1,
@@ -764,21 +773,25 @@ static bool d12_load_scene(const struct obj_scene *scene, bool *loaded)
       return false;
    memset(white, 0xff, 4);
 
-   return   d12_create_textures()
-         && d12_create_views()
-         && d12_create_parts(scene, loaded)
-         && d12_upload_scene(scene);
+   return d12_create_textures() && d12_create_views();
 }
 
 static bool d12_scene_end(const struct obj_scene *scene)
 {
    bool *loaded = NULL;
+   unsigned i;
    bool ret     = false;
+   bool keep    = scene && scene->keep_textures && d12.textures
+      && d12.num_textures == scene->num_textures + 1;
 
    if (scene)
    {
-      d12.textures = (struct d12_texture*)
-         calloc(scene->num_textures + 1, sizeof(*d12.textures));
+      if (!keep)
+      {
+         d12_free_textures();
+         d12.textures = (struct d12_texture*)
+            calloc(scene->num_textures + 1, sizeof(*d12.textures));
+      }
       d12.parts    = (struct d12_part*)
          calloc(scene->num_parts, sizeof(*d12.parts));
       loaded       = (bool*)calloc(scene->num_textures + 1, sizeof(*loaded));
@@ -787,7 +800,11 @@ static bool d12_scene_end(const struct obj_scene *scene)
    {
       d12.num_textures = scene->num_textures + 1;
       d12.nearest      = scene->nearest;
-      ret              = d12_load_scene(scene, loaded);
+      ret              = keep || d12_load_textures(scene);
+      for (i = 0; i < scene->num_textures; i++)
+         loaded[i]     = d12.textures[i].res != NULL;
+      ret              = ret && d12_create_parts(scene, loaded)
+         && d12_upload_scene(scene);
    }
    free(loaded);
 
