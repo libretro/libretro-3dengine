@@ -18,7 +18,9 @@
 #include "collision_detection.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../engine/math3d.h"
 
@@ -33,6 +35,315 @@ static struct coll_triangle *coll_triangles;
 static size_t coll_num_triangles;
 static size_t coll_max_triangles;
 
+/* ---- finding the triangles near the player ---------------------------
+ * A tree of boxes over the triangles in the order of a space filling
+ * curve. Each box of the first level holds COLL_FANOUT triangles and each
+ * one above it as many boxes, so a level needs no more than its boxes. */
+
+#define COLL_FANOUT     8
+#define COLL_MAX_LEVELS 12
+
+struct coll_box
+{
+   vec3_t box_min;
+   vec3_t box_max;
+};
+
+struct coll_key
+{
+   uint32_t key_code;
+   uint32_t key_index;
+};
+
+static struct
+{
+   void *tree_memory;
+   struct coll_box *tree_levels[COLL_MAX_LEVELS];
+   size_t tree_counts[COLL_MAX_LEVELS];
+   uint32_t *tree_order;    /* triangles as the first level has them */
+   uint32_t *tree_near;     /* a bit for each triangle found */
+   size_t tree_near_first;  /* the words with some */
+   size_t tree_near_end;
+   unsigned tree_num_levels; /* 0: there is no tree */
+} coll_tree;
+
+static void coll_box_empty(struct coll_box *box)
+{
+   unsigned i;
+   for (i = 0; i < 3; i++)
+   {
+      box->box_min[i] = 1e38f;
+      box->box_max[i] = -1e38f;
+   }
+}
+
+static void coll_box_add(struct coll_box *box, const vec3_t lo,
+      const vec3_t hi)
+{
+   unsigned i;
+   for (i = 0; i < 3; i++)
+   {
+      if (lo[i] < box->box_min[i])
+         box->box_min[i] = lo[i];
+      if (hi[i] > box->box_max[i])
+         box->box_max[i] = hi[i];
+   }
+}
+
+static bool coll_box_overlaps(const struct coll_box *a,
+      const struct coll_box *b)
+{
+   return a->box_min[0] <= b->box_max[0] && a->box_max[0] >= b->box_min[0]
+       && a->box_min[1] <= b->box_max[1] && a->box_max[1] >= b->box_min[1]
+       && a->box_min[2] <= b->box_max[2] && a->box_max[2] >= b->box_min[2];
+}
+
+/* Two zero bits before each of the low ten */
+static uint32_t coll_spread_bits(uint32_t v)
+{
+   v = (v | (v << 16)) & 0x030000ffu;
+   v = (v | (v <<  8)) & 0x0300f00fu;
+   v = (v | (v <<  4)) & 0x030c30c3u;
+   v = (v | (v <<  2)) & 0x09249249u;
+   return v;
+}
+
+static uint32_t coll_code(const struct coll_triangle *tri,
+      const struct coll_box *all)
+{
+   unsigned i;
+   uint32_t code = 0;
+
+   for (i = 0; i < 3; i++)
+   {
+      float size = all->box_max[i] - all->box_min[i];
+      float at   = (tri->a[i] + tri->b[i] + tri->c[i]) / 3.0f
+         - all->box_min[i];
+      at         = size > 0.0f ? at / size * 1023.0f : 0.0f;
+      /* Not a number is neither. */
+      if (at >= 1023.0f)
+         code |= coll_spread_bits(1023) << i;
+      else if (at > 0.0f)
+         code |= coll_spread_bits((uint32_t)at) << i;
+   }
+   return code;
+}
+
+/* Three passes, so the result is in the other array. */
+static void coll_sort(struct coll_key *keys, struct coll_key *sorted,
+      size_t count)
+{
+   unsigned shift;
+   size_t i;
+
+   for (shift = 0; shift < 30; shift += 10)
+   {
+      size_t starts[1024];
+      size_t sum            = 0;
+      struct coll_key *swap = keys;
+
+      memset(starts, 0, sizeof(starts));
+      for (i = 0; i < count; i++)
+         starts[(keys[i].key_code >> shift) & 1023]++;
+      for (i = 0; i < 1024; i++)
+      {
+         size_t next = sum + starts[i];
+         starts[i]   = sum;
+         sum         = next;
+      }
+      for (i = 0; i < count; i++)
+         sorted[starts[(keys[i].key_code >> shift) & 1023]++] = keys[i];
+      keys   = sorted;
+      sorted = swap;
+   }
+}
+
+static void coll_tree_free(void)
+{
+   free(coll_tree.tree_memory);
+   memset(&coll_tree, 0, sizeof(coll_tree));
+}
+
+void coll_triangles_finish(void)
+{
+   size_t i, words, count, boxes;
+   unsigned level, levels;
+   struct coll_box all;
+   struct coll_box *box;
+   struct coll_key *keys;
+
+   coll_tree_free();
+   /* As quick without */
+   if (coll_num_triangles <= COLL_FANOUT * 2)
+      return;
+
+   words  = (coll_num_triangles + 31) / 32;
+   levels = 0;
+   boxes  = 0;
+   count  = coll_num_triangles;
+   do
+   {
+      count                           = (count + COLL_FANOUT - 1) / COLL_FANOUT;
+      coll_tree.tree_counts[levels++] = count;
+      boxes                          += count;
+   } while (count > COLL_FANOUT && levels < COLL_MAX_LEVELS);
+
+   coll_tree.tree_memory = malloc(boxes * sizeof(struct coll_box)
+         + (coll_num_triangles + words) * sizeof(uint32_t));
+   keys                  = (struct coll_key*)
+      malloc(coll_num_triangles * 2 * sizeof(*keys));
+   if (!coll_tree.tree_memory || !keys)
+   {
+      free(keys);
+      coll_tree_free();
+      return;
+   }
+
+   box = (struct coll_box*)coll_tree.tree_memory;
+   for (level = 0; level < levels; level++)
+   {
+      coll_tree.tree_levels[level] = box;
+      box                         += coll_tree.tree_counts[level];
+   }
+   coll_tree.tree_order = (uint32_t*)box;
+   coll_tree.tree_near  = coll_tree.tree_order + coll_num_triangles;
+   memset(coll_tree.tree_near, 0, words * sizeof(uint32_t));
+
+   coll_box_empty(&all);
+   for (i = 0; i < coll_num_triangles; i++)
+   {
+      const struct coll_triangle *tri = &coll_triangles[i];
+      coll_box_add(&all, tri->a, tri->a);
+      coll_box_add(&all, tri->b, tri->b);
+      coll_box_add(&all, tri->c, tri->c);
+   }
+   for (i = 0; i < coll_num_triangles; i++)
+   {
+      keys[i].key_code  = coll_code(&coll_triangles[i], &all);
+      keys[i].key_index = (uint32_t)i;
+   }
+   coll_sort(keys, keys + coll_num_triangles, coll_num_triangles);
+   for (i = 0; i < coll_num_triangles; i++)
+      coll_tree.tree_order[i] = keys[coll_num_triangles + i].key_index;
+   free(keys);
+
+   box = coll_tree.tree_levels[0];
+   for (i = 0; i < coll_num_triangles; i++)
+   {
+      const struct coll_triangle *tri =
+         &coll_triangles[coll_tree.tree_order[i]];
+      if (i % COLL_FANOUT == 0)
+         coll_box_empty(&box[i / COLL_FANOUT]);
+      coll_box_add(&box[i / COLL_FANOUT], tri->a, tri->a);
+      coll_box_add(&box[i / COLL_FANOUT], tri->b, tri->b);
+      coll_box_add(&box[i / COLL_FANOUT], tri->c, tri->c);
+   }
+   for (level = 1; level < levels; level++)
+   {
+      const struct coll_box *below = coll_tree.tree_levels[level - 1];
+      box                          = coll_tree.tree_levels[level];
+      for (i = 0; i < coll_tree.tree_counts[level - 1]; i++)
+      {
+         if (i % COLL_FANOUT == 0)
+            coll_box_empty(&box[i / COLL_FANOUT]);
+         coll_box_add(&box[i / COLL_FANOUT], below[i].box_min,
+               below[i].box_max);
+      }
+   }
+   coll_tree.tree_num_levels = levels;
+}
+
+/* first and end are of the boxes of a level. */
+static void coll_tree_find(const struct coll_box *area, unsigned level,
+      size_t first, size_t end)
+{
+   size_t i, j;
+
+   for (i = first; i < end; i++)
+   {
+      size_t below     = i * COLL_FANOUT;
+      size_t below_end = below + COLL_FANOUT;
+      size_t limit     = level ? coll_tree.tree_counts[level - 1]
+         : coll_num_triangles;
+
+      if (!coll_box_overlaps(&coll_tree.tree_levels[level][i], area))
+         continue;
+      if (below_end > limit)
+         below_end = limit;
+      if (level)
+      {
+         coll_tree_find(area, level - 1, below, below_end);
+         continue;
+      }
+      for (j = below; j < below_end; j++)
+      {
+         uint32_t index = coll_tree.tree_order[j];
+         size_t word    = index / 32;
+         coll_tree.tree_near[word] |= (uint32_t)1 << (index % 32);
+         if (word < coll_tree.tree_near_first)
+            coll_tree.tree_near_first = word;
+         if (word >= coll_tree.tree_near_end)
+            coll_tree.tree_near_end   = word + 1;
+      }
+   }
+}
+
+/* Finds what a player who moves from pos by from to until times velocity
+ * can touch. coll_next() then returns them in the order they were pushed:
+ * which of two at the same distance counts depends on that. */
+static void coll_find(const vec3_t pos, const vec3_t velocity, float from,
+      float until)
+{
+   unsigned i;
+   struct coll_box area;
+
+   if (!coll_tree.tree_num_levels)
+      return;
+
+   for (i = 0; i < 3; i++)
+   {
+      float a         = pos[i] + from  * velocity[i];
+      float b         = pos[i] + until * velocity[i];
+      /* The player's radius is 1. The rest is for rounding. */
+      float margin    = 1.25f + 0.001f * (float)fabs(pos[i]);
+      area.box_min[i] = (a < b ? a : b) - margin;
+      area.box_max[i] = (a < b ? b : a) + margin;
+   }
+
+   i = coll_tree.tree_num_levels - 1;
+   coll_tree.tree_near_first = (coll_num_triangles + 31) / 32;
+   coll_tree.tree_near_end   = 0;
+   coll_tree_find(&area, i, 0, coll_tree.tree_counts[i]);
+}
+
+/* index is 0 at first, then where the last call left it. NULL at the end,
+ * which has to be reached. */
+static const struct coll_triangle *coll_next(size_t *index)
+{
+   if (!coll_tree.tree_num_levels)
+      return *index < coll_num_triangles
+         ? &coll_triangles[(*index)++] : NULL;
+
+   for (; coll_tree.tree_near_first < coll_tree.tree_near_end;
+         coll_tree.tree_near_first++, *index = 0)
+   {
+      uint32_t *word = &coll_tree.tree_near[coll_tree.tree_near_first];
+      for (; *word; (*index)++)
+      {
+         uint32_t bit = (uint32_t)1 << *index;
+         if (*word & bit)
+         {
+            *word &= ~bit;
+            return &coll_triangles[coll_tree.tree_near_first * 32
+               + (*index)++];
+         }
+      }
+   }
+   return NULL;
+}
+
+/* ---- what they do to the player -------------------------------------- */
+
 /* out = v + scale * dir */
 #define COLL_MADD(out, v, scale, dir) \
    out[0] = v[0] + (scale) * dir[0]; \
@@ -44,7 +355,6 @@ static size_t coll_max_triangles;
    out[1] = u[1] - v[1]; \
    out[2] = u[2] - v[2]
 
-/* Probably not the most efficient way to do collision handling ... :) */
 static bool coll_inside_triangle(const struct coll_triangle *tri,
       const vec3_t pos)
 {
@@ -141,13 +451,15 @@ static float coll_line_crash_time(const vec3_t pos, const vec3_t v,
 
 void coll_wall_hug_detection(vec3_t player_pos)
 {
-   size_t i;
+   static const vec3_t still           = { 0.0f, 0.0f, 0.0f };
+   size_t i                            = 0;
    float min_dist                      = 1.0f;
+   const struct coll_triangle *tri;
    const struct coll_triangle *closest = NULL;
 
-   for (i = 0; i < coll_num_triangles; i++)
+   coll_find(player_pos, still, 0.0f, 0.0f);
+   while ((tri = coll_next(&i)))
    {
-      const struct coll_triangle *tri = &coll_triangles[i];
       float plane_dist = tri->n0 - vec3_dot(player_pos, tri->normal);
 
       /* Might be hugging too close. */
@@ -172,8 +484,9 @@ void coll_wall_hug_detection(vec3_t player_pos)
 
 void coll_detection(vec3_t player_pos, vec3_t velocity)
 {
-   size_t i;
+   size_t i                            = 0;
    vec3_t crash_point;
+   const struct coll_triangle *tri;
    float min_time                      = 1.0f;
    bool crash                          = false;
    const struct coll_triangle *closest = NULL;
@@ -183,9 +496,9 @@ void coll_detection(vec3_t player_pos, vec3_t velocity)
 
    m3d_set(crash_point, 0.0f, 0.0f, 0.0f);
 
-   for (i = 0; i < coll_num_triangles; i++)
+   coll_find(player_pos, velocity, COLL_TWIDDLE_FACTOR, 1.0f);
+   while ((tri = coll_next(&i)))
    {
-      const struct coll_triangle *tri = &coll_triangles[i];
       float plane_dist      = tri->n0 - vec3_dot(player_pos, tri->normal);
       float towards_plane_v = vec3_dot(velocity, tri->normal);
       float ticks_to_hit;
@@ -287,6 +600,7 @@ void coll_detection(vec3_t player_pos, vec3_t velocity)
 bool coll_triangles_reserve(size_t count)
 {
    coll_num_triangles = 0;
+   coll_tree_free();
    if (count > coll_max_triangles)
    {
       free(coll_triangles);
@@ -331,6 +645,7 @@ void coll_triangles_push(const vec3_t a, const vec3_t b, const vec3_t c,
 
 void coll_triangles_free(void)
 {
+   coll_tree_free();
    free(coll_triangles);
    coll_triangles     = NULL;
    coll_num_triangles = 0;

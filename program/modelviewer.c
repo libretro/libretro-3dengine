@@ -265,6 +265,8 @@ static bool modelviewer_load_scene(void)
       memcpy(vertices + scene.max_vertices, once, sizeof(once));
       ret = obj_scene_build(&scene, vertices,
             viewer.walk ? modelviewer_triangle : NULL, NULL);
+      if (ret && viewer.walk)
+         coll_triangles_finish();
       ret = active_renderer->scene_end(ret ? &scene : NULL);
    }
    obj_scene_close(&scene);

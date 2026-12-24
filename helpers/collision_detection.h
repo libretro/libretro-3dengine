@@ -27,6 +27,9 @@
 bool coll_triangles_reserve(size_t count);
 void coll_triangles_push(const vec3_t a, const vec3_t b, const vec3_t c,
       const vec3_t player_size);
+/* After the last one: makes finding those near the player quick. Works
+ * without, too. */
+void coll_triangles_finish(void);
 void coll_triangles_free(void);
 
 /* Positions and velocities are in units of the player's size. */
