@@ -121,6 +121,9 @@ extern const struct renderer renderer_d3d12;
 #ifdef HAVE_DEKO3D
 extern const struct renderer renderer_deko3d;
 #endif
+#ifdef HAVE_METAL
+extern const struct renderer renderer_metal;
+#endif
 
 /* ---- what the shaders are given -------------------------------------
  * Laid out alike for std140 and HLSL cbuffers. */

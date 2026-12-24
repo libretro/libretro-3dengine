@@ -36,6 +36,7 @@ else ifneq (,$(findstring osx,$(platform)))
    fpic := -fPIC
    SHARED := -dynamiclib
    GL_LIB := -framework OpenGL
+   HAVE_METAL ?= 1
    DEFINES += -DOSX
    CFLAGS += $(DEFINES)
    OSXVER = `sw_vers -productVersion | cut -d. -f 2`
@@ -106,7 +107,9 @@ ifeq ($(IOSSDK),)
    IOSSDK := $(shell xcodebuild -version -sdk iphoneos Path)
 endif
 
+# A device with Metal has a 64-bit CPU
 ifeq ($(platform),ios-arm64)
+   HAVE_METAL ?= 1
    CC = clang -arch arm64 -isysroot $(IOSSDK)
 else
    CC = clang -arch armv7 -isysroot $(IOSSDK)
@@ -124,6 +127,7 @@ endif
 else ifeq ($(platform), tvos-arm64)
    TARGET := $(TARGET_NAME)_libretro_tvos.dylib
    GLES := 1
+   HAVE_METAL ?= 1
    SHARED := -dynamiclib
    GL_LIB := -framework OpenGLES
 
@@ -310,6 +314,10 @@ endif
 
 ifeq (,$(findstring msvc,$(platform)))
 LIBS += -lm
+# Metal's objects are used through the Objective-C runtime alone
+ifeq ($(HAVE_METAL),1)
+   LIBS += -lobjc
+endif
 endif
 
 OBJOUT   = -o

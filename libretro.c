@@ -85,6 +85,9 @@ static const struct hw_context hw_contexts[] = {
 #ifdef HAVE_DEKO3D
    { RETRO_HW_CONTEXT_DEKO3D, &renderer_deko3d },
 #endif
+#ifdef HAVE_METAL
+   { RETRO_HW_CONTEXT_METAL, &renderer_metal },
+#endif
 };
 
 const struct renderer *active_renderer;

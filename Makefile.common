@@ -53,6 +53,11 @@ SOURCES_C   += $(LIBRETRO_COMM_DIR)/memmap/memalign.c
 endif
 endif
 
+ifeq ($(HAVE_METAL),1)
+COREDEFINES += -DHAVE_METAL
+SOURCES_C   += $(CORE_DIR)/engine/metal_renderer.c
+endif
+
 # The image formats a material's or cube's texture can be in
 COREDEFINES += -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RTGA -DHAVE_RDDS
 
