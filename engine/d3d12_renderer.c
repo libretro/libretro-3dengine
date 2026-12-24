@@ -1076,7 +1076,7 @@ static void d12_draw_pass(const struct render_frame *frame,
    ID3D12GraphicsCommandList_RSSetScissorRects(d12.cmd, 1, &scissor);
 
    /* Depth from 0 */
-   m3d_scaling(&clip, 1.0f, 1.0f, 0.5f);
+   matrix_4x4_scale(clip, 1.0f, 1.0f, 0.5f);
    MAT_ELEM_4X4(clip, 2, 3) = 0.5f;
    render_fill_transform(&transform, frame, pass, &clip);
    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(d12.cmd,

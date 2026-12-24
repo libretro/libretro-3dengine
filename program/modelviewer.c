@@ -189,7 +189,7 @@ static void scenewalker_input(void)
 
    vec3_copy(center, viewer.player_pos);
    vec3_add(center, look);
-   m3d_look_at(&viewer.view, viewer.player_pos, center, up);
+   matrix_4x4_lookat(viewer.view, viewer.player_pos, center, up);
 }
 
 /* ---- model viewer --------------------------------------------------- */
@@ -222,8 +222,8 @@ static void modelviewer_input(void)
    viewer.rotate_x += analog_y * 0.0001f;
    viewer.rotate_y += analog_x * 0.00015f;
 
-   m3d_translation(&viewer.model, 0.0f, 0.0f, -40.0f);
-   m3d_scaling(&m, viewer.scale, viewer.scale, viewer.scale);
+   matrix_4x4_translate(viewer.model, 0.0f, 0.0f, -40.0f);
+   matrix_4x4_scale(m, viewer.scale, viewer.scale, viewer.scale);
    m3d_mul(&viewer.model, &viewer.model, &m);
    m3d_rotation_x(&m, viewer.rotate_x);
    m3d_mul(&viewer.model, &viewer.model, &m);
@@ -341,7 +341,7 @@ static void modelviewer_vr_passes(struct render_frame *frame)
    unsigned i;
    math_matrix_4x4 rig, rotate;
 
-   m3d_translation(&rig, viewer.player_pos[0], viewer.player_pos[1],
+   matrix_4x4_translate(rig, viewer.player_pos[0], viewer.player_pos[1],
          viewer.player_pos[2]);
    m3d_rotation_y(&rotate, viewer.view_deg_y);
    m3d_mul(&rig, &rig, &rotate);
@@ -401,10 +401,8 @@ static void modelviewer_run(void)
    else
    {
       struct render_pass *pass = &frame.passes[0];
-      if (viewer.walk)
-         m3d_perspective(&pass->proj, 45.0f, 640.0f / 480.0f, 1.0f, 100.0f);
-      else
-         m3d_perspective(&pass->proj, 45.0f, 4.0f / 3.0f, 0.2f, 100.0f);
+      matrix_4x4_projection(pass->proj, M3D_RADIANS(45.0f), 4.0f / 3.0f,
+            viewer.walk ? 1.0f : 0.2f, 100.0f);
       pass->view       = viewer.view;
       vec3_copy(pass->eye_pos, viewer.player_pos);
       pass->x          = 0;

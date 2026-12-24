@@ -322,7 +322,7 @@ void coll_triangles_push(const vec3_t a, const vec3_t b, const vec3_t c,
    COLL_SUB(ab, tri->b, tri->a);
    COLL_SUB(ac, tri->c, tri->a);
    vec3_cross(tri->normal, ab, ac);
-   m3d_normalize(tri->normal);
+   vec3_normalize(tri->normal);
    vec3_scale(tri->normal, -1.0f);
 
    /* Plane constant */

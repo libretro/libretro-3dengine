@@ -335,7 +335,7 @@ static bool gl_mesh_render(const struct render_frame *frame,
     * unless it was told the origin is at the bottom left. */
    if (!hw_render.bottom_left_origin)
    {
-      m3d_scaling(&flip, 1.0f, -1.0f, 1.0f);
+      matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
       clip = &flip;
    }
 

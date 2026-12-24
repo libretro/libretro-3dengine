@@ -381,9 +381,10 @@ static void instancingviewer_draw_cubes(const vec3_t look)
 
    vec3_copy(center, cubes.player_pos);
    vec3_add(center, look);
-   m3d_look_at(&view, cubes.player_pos, center, up);
-   m3d_perspective(&vp, 45.0f, 640.0f / 480.0f, 5.0f, 500.0f);
-   m3d_scaling(&flip, 1.0f, -1.0f, 1.0f);
+   matrix_4x4_lookat(view, cubes.player_pos, center, up);
+   matrix_4x4_projection(vp, M3D_RADIANS(45.0f), 640.0f / 480.0f,
+         5.0f, 500.0f);
+   matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
    m3d_mul(&vp, &flip, &vp);
    m3d_mul(&vp, &vp, &view);
 

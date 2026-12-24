@@ -708,7 +708,7 @@ static void d11_draw_pass(const struct render_frame *frame,
    ID3D11DeviceContext_RSSetViewports(d11.ctx, 1, &viewport);
 
    /* Depth from 0 */
-   m3d_scaling(&clip, 1.0f, 1.0f, 0.5f);
+   matrix_4x4_scale(clip, 1.0f, 1.0f, 0.5f);
    MAT_ELEM_4X4(clip, 2, 3) = 0.5f;
    render_fill_transform(&transform, frame, pass, &clip);
    render_fill_lighting(&lighting, frame, pass);

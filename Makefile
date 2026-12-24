@@ -272,7 +272,8 @@ include Makefile.common
 ifeq ($(C89_BUILD), 1)
    CFLAGS += -std=c89 -ansi -D_GNU_SOURCE -pedantic -Werror=pedantic -Wno-long-long \
              -Wno-variadic-macros -Werror=declaration-after-statement \
-             -Werror=implicit-function-declaration
+             -Werror=implicit-function-declaration \
+             -include libretro-common/include/compat/mingw_math.h
 endif
 
 OBJECTS := $(SOURCES_C:.c=.o)

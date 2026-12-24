@@ -60,7 +60,7 @@ static INLINE void vr_eye_pose_matrix(math_matrix_4x4 *m,
    else
       w = 1.0f;
 
-   m3d_translation(m, e->position[0], e->position[1], e->position[2]);
+   matrix_4x4_translate(*m, e->position[0], e->position[1], e->position[2]);
    MAT_ELEM_4X4(*m, 0, 0) = 1.0f - 2.0f * (y * y + z * z);
    MAT_ELEM_4X4(*m, 1, 0) = 2.0f * (x * y + w * z);
    MAT_ELEM_4X4(*m, 2, 0) = 2.0f * (x * z - w * y);
@@ -105,7 +105,7 @@ static INLINE void vr_head_forward_xz(vec3_t out,
    if (vec3_dot(out, out) < 0.001f * 0.001f) /* looking straight up/down */
       m3d_set(out, 0.0f, 0.0f, -1.0f);
    else
-      m3d_normalize(out);
+      vec3_normalize(out);
 }
 
 /* How long a lost headset is waited for before going flat. A video reinit

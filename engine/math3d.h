@@ -18,6 +18,9 @@
 #ifndef ENGINE_MATH3D_H__
 #define ENGINE_MATH3D_H__
 
+#ifdef _MSC_VER
+#include <compat/msvc.h>
+#endif
 #include <gfx/math/vector_3.h>
 #include <gfx/math/matrix_4x4.h>
 
@@ -25,22 +28,18 @@
  * Matrices are column-major with OpenGL clip space, angles in degrees.
  * out may be one of the inputs. */
 
+#define M3D_RADIANS(deg) \
+   ((deg) * (3.1415926535897932384626433832795f / 180.0f))
+
 void m3d_set(vec3_t out, float x, float y, float z);
-void m3d_normalize(vec3_t v);
 
 void m3d_mul(math_matrix_4x4 *out,
       const math_matrix_4x4 *a, const math_matrix_4x4 *b);
-void m3d_translation(math_matrix_4x4 *out, float x, float y, float z);
-void m3d_scaling(math_matrix_4x4 *out, float x, float y, float z);
 void m3d_rotation_x(math_matrix_4x4 *out, float degrees);
 void m3d_rotation_y(math_matrix_4x4 *out, float degrees);
 
-void m3d_perspective(math_matrix_4x4 *out, float fovy, float aspect,
-      float znear, float zfar);
 void m3d_frustum(math_matrix_4x4 *out, float left, float right,
       float bottom, float top, float znear, float zfar);
-void m3d_look_at(math_matrix_4x4 *out, const vec3_t eye,
-      const vec3_t center, const vec3_t up);
 
 /* The inverse of a rotation and translation, nothing else. */
 void m3d_invert_rigid(math_matrix_4x4 *out, const math_matrix_4x4 *m);

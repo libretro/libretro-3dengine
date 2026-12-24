@@ -1514,7 +1514,7 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    vkCmdSetScissor(cmd, 0, 1, &scissor);
 
    /* Y down, and depth from 0 */
-   m3d_scaling(&clip, 1.0f, -1.0f, 0.5f);
+   matrix_4x4_scale(clip, 1.0f, -1.0f, 0.5f);
    MAT_ELEM_4X4(clip, 2, 3) = 0.5f;
    render_fill_transform(&transform, frame, pass, &clip);
    vkCmdPushConstants(cmd, vkr.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,

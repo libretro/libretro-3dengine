@@ -266,23 +266,8 @@ struct rpng_process
 #endif
    void *stream;
    const struct trans_stream_backend *stream_backend;
-   /* Unfiltering runs in place inside the inflate ring wherever a
-    * kernel's stores cannot clobber raw bytes a later step still
-    * needs: None, Up, the prefix and stride-exact Sub widths, and
-    * Average/Paeth at stride == window (bpp 4 and 8).  For those, a
-    * line's decoded bytes overwrite its raw bytes and the previous
-    * line's ring slot doubles as the prev pointer; held is that
-    * slot's byte size, excluded from restore_buf_size until the next
-    * line no longer needs it, so the ring cannot recycle it.  The
-    * remaining filter/bpp combinations keep their wide window stores
-    * and decode out of place into three rotating scratch lines -
-    * three, because the wavefront pair needs two fresh lines while a
-    * third may still be the pair's prev. If row 0 is filtered,
-    * scratch[0] is its zero predecessor. scratch_cur indexes the most
-    * recently written line, so (cur + 1) % 3 and (cur + 2) % 3 are
-    * always free. */
-   uint8_t       *scratch[3];
-   unsigned       scratch_cur;
+   /* In-place filters hold the previous row in the ring until its
+    * successor has consumed it. Direct RGBA uses the output instead. */
    const uint8_t *prev_line;
    size_t         held;
    uint8_t *inflate_buf;      /* walking read cursor for the filters     */
@@ -309,18 +294,12 @@ struct rpng_process
    size_t    image_stride;    /* pixels from one row of the image to the
                                * next: its width, or what
                                * rpng_set_output was given               */
-   /* Kept for the whole decode rather than per pass: the scanline
-    * buffers (one block, lines_cap bytes total, at the image's full
-    * pitch, which no pass exceeds) and the Adam7 pass buffer (pass_cap
-    * pixels, the largest of passes 1-6; pass 7 needs none). */
-   uint8_t  *lines;
-   size_t    lines_cap;
+   /* Reused by Adam7 passes 1 through 6. */
    uint32_t *pass_buf;
    size_t    pass_cap;
    size_t inflate_buf_size;   /* expected total inflated bytes (geometry) */
-   size_t ring_size;          /* allocation size of inflate_base.  Equal to
-                               * inflate_buf_size for interlaced images and
-                               * images at or below the ring floor; smaller
+   size_t ring_size;          /* active capacity of inflate_base. Equal to
+                               * inflate_buf_size below the ring floor; smaller
                                * for regular images, where the window
                                * recycles: writes land at
                                * inflated_total % ring_size and the read
@@ -333,6 +312,7 @@ struct rpng_process
    uint32_t span_pos;        /* bytes of it already consumed            */
    size_t inflate_alloc;     /* inflate_base's allocation (ring_size may
                               * narrow to whole pass-7 lines within it) */
+   size_t borrowed_end;      /* end of bound output, zero for owned history */
    size_t inflated_total;    /* monotone bytes produced by the stream   */
    size_t adam7_slid;        /* of those, the consumed passes slid off  */
    size_t total_out;
@@ -534,29 +514,25 @@ static void rpng_filter_up(uint8_t *out,
 #endif
 }
 
-/* --- PNG reverse filter SIMD paths for RGBA (bpp == 4) ------------------
- *
- * The SUB, AVERAGE and PAETH filters all have a per-pixel recurrence:
- *   decoded[i] depends on decoded[i - bpp] from the same scanline.
- *
- * For RGBA (bpp == 4) the recurrence distance equals one SIMD "pixel", so
- * we can process the 4 channels of each pixel in parallel within a single
- * vector register while still respecting the pixel-to-pixel chain.  This
- * eliminates the per-byte branch and scalar dependency chain that costs
- * most in the scalar versions (PAETH especially, where each byte has two
- * unpredictable branches).
- *
- * All three helpers assume:
- *   - bpp == 4, pitch is a multiple of 4 (guaranteed by PNG spec for RGBA)
- *   - prev is a valid previous-line pointer (a zero line on row 0
- *     from rpng_prepare_filter)
- *   - raw and decoded may alias (the original code memcpy's raw->decoded
- *     first; we do the filter in-place from raw directly)
- *
- * For bpp != 4 we keep the scalar path.  The payoff would be smaller there
- * (palette/gray images are smaller to begin with) and the SIMD layout is
- * more awkward.
- */
+#if defined(RPNG_SIMD_SSE2) || defined(RPNG_SIMD_NEON)
+/* Store exactly one pixel so the next raw sample stays intact. */
+static INLINE void rpng_store_pixel(uint8_t *p, uint32_t v, unsigned bpp)
+{
+   if (bpp == 4)
+      memcpy(p, &v, 4);
+   else if (bpp == 3)
+      memcpy(p, &v, 3);
+   else if (bpp == 2)
+      memcpy(p, &v, 2);
+   else
+      memcpy(p, &v, 1);
+}
+
+#endif
+
+/* Sub, Average and Paeth depend on the previous pixel in the row.
+ * Vector loads may span several pixels, but stores stop at the current
+ * pixel so raw and decoded can alias. */
 #if defined(RPNG_SIMD_SSE2)
 
 /* Load 4 bytes (one RGBA pixel) and zero-extend each to 16 bits so that
@@ -574,25 +550,21 @@ static INLINE __m128i rpng_load4_u8_to_u16(const uint8_t *p)
    return _mm_unpacklo_epi8(_mm_cvtsi32_si128(tmp), _mm_setzero_si128());
 }
 
-/* Store only the current pixel for one- and two-byte strides.
- * Three-byte pixels still use a separate line with overlapping
- * four-byte stores. */
-static INLINE void rpng_store_pixel(uint8_t *p, uint32_t v, unsigned bpp)
+static INLINE void rpng_store_wide(uint8_t *p, __m128i v, unsigned bpp)
 {
-   if (bpp == 1)
-      *p = (uint8_t)v;
-   else if (bpp == 2)
-   {
-      uint16_t half = (uint16_t)v;
-      memcpy(p, &half, sizeof(half));
-   }
+   if (bpp == 8)
+      _mm_storel_epi64((__m128i*)p, v);
    else
-      memcpy(p, &v, sizeof(v));
+   {
+      uint32_t lo = (uint32_t)_mm_cvtsi128_si32(v);
+      uint16_t hi = (uint16_t)_mm_extract_epi16(v, 2);
+      memcpy(p, &lo, 4);
+      memcpy(p + 4, &hi, 2);
+   }
 }
 
 /* Write the low pixel lanes of a 16-bit-lane register back to memory
- * as packed u8.  We mask to 0x00FF before packus so wrap-around (the PNG
- * filter arithmetic is mod 256) is preserved rather than saturated. */
+ * as packed u8. The predictor already wrapped each sum to a byte. */
 static INLINE void rpng_store_pixel_u16_to_u8(uint8_t *p, __m128i v, unsigned bpp)
 {
    __m128i packed = _mm_packus_epi16(v, _mm_setzero_si128());
@@ -609,19 +581,17 @@ static INLINE __m128i rpng_load8_u8_to_u16(const uint8_t *p)
    return _mm_unpacklo_epi8(v, _mm_setzero_si128());
 }
 
-/* Store all 8 lanes back as packed u8.  The caller guarantees 8 bytes of
- * room; lanes past the stride are overwritten by later iterations or by
- * the scalar tail. */
-static INLINE void rpng_store8_u16_to_u8(uint8_t *p, __m128i v)
+static INLINE void rpng_store8_u16_to_u8(uint8_t *p, __m128i v, unsigned bpp)
 {
-   _mm_storel_epi64((__m128i*)p, _mm_packus_epi16(v, v));
+   rpng_store_wide(p, _mm_packus_epi16(v, v), bpp);
 }
 
 /* Sub and Average both fit in 8-bit lanes, so unlike Paeth they never
  * need the widening load.  Sub is a plain mod-256 add.  Average wants
- * floor((a + b) / 2) and pavgb gives (a + b + 1) >> 1, but
- *   floor((a + b) / 2) = pavgb(a, b) - ((a ^ b) & 1)
- * so the rounding correction is two extra ops off the critical path.
+ * floor((a + b) / 2). Carry complemented bytes so the rounding-up
+ * average gives 255 - floor((a + b) / 2). Subtracting the residual
+ * yields the complemented output, ready for the next pixel. Only
+ * the store and the original upper row need a bitwise inversion.
  * Staying in u8 removes the unpack from the loop-carried chain and
  * doubles the useful lanes; see rpng_filter_paeth_simd for why a fixed
  * window may be stepped by an arbitrary stride. */
@@ -705,6 +675,35 @@ static void rpng_filter_sub_prefix4(uint8_t *decoded,
       decoded[i] = (uint8_t)(raw[i] + (i >= 4 ? decoded[i - 4] : 0));
 }
 
+#ifdef RPNG_SSSE3
+/* Form the prefix in each vector independently. Only the shuffle of
+ * the previous vector's final pixel and the last add are serial. */
+static RPNG_SSSE3_TARGET void rpng_sub_rgb(uint8_t *row, size_t pitch,
+      unsigned bpp)
+{
+   size_t i = 0;
+   __m128i carry = _mm_setzero_si128();
+   const __m128i repeat = bpp == 3
+      ? _mm_setr_epi8(13,14,15,13,14,15,13,14,15,13,14,15,13,14,15,13)
+      : _mm_setr_epi8(10,11,12,13,14,15,10,11,12,13,14,15,10,11,12,13);
+   for (; i + 16 <= pitch; i += 16)
+   {
+      __m128i x = _mm_loadu_si128((const __m128i*)(row + i));
+      if (bpp == 3)
+         x = _mm_add_epi8(x, _mm_slli_si128(x, 3));
+      x = _mm_add_epi8(x, _mm_slli_si128(x, 6));
+      x = _mm_add_epi8(x, _mm_slli_si128(x, 12));
+      x = _mm_add_epi8(x, carry);
+      _mm_storeu_si128((__m128i*)(row + i), x);
+      carry = _mm_shuffle_epi8(x, repeat);
+   }
+   if (!i)
+      i = bpp;
+   for (; i < pitch; i++)
+      row[i] += row[i - bpp];
+}
+#endif
+
 static void rpng_filter_sub_simd(uint8_t *decoded,
       const uint8_t *raw, size_t pitch, unsigned bpp)
 {
@@ -737,7 +736,7 @@ static void rpng_filter_sub_simd(uint8_t *decoded,
       {
          __m128i out = _mm_add_epi8(
                _mm_loadl_epi64((const __m128i*)(raw + i)), prev_pixel);
-         _mm_storel_epi64((__m128i*)(decoded + i), out);
+         rpng_store_wide(decoded + i, out, bpp);
          prev_pixel  = out;
       }
    }
@@ -754,18 +753,16 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
       const uint8_t *raw, const uint8_t *prev, size_t pitch, unsigned bpp)
 {
    size_t i           = 0;
-   __m128i prev_pixel = _mm_setzero_si128();
-   const __m128i one  = _mm_set1_epi8(1);
+   const __m128i inv = _mm_set1_epi8(-1);
+   __m128i left      = inv;
    if (bpp <= 4)
    {
       for (; i + 4 <= pitch; i += bpp)
       {
          __m128i pv  = rpng_load4_u8(prev + i);
-         __m128i avg = _mm_sub_epi8(_mm_avg_epu8(prev_pixel, pv),
-               _mm_and_si128(_mm_xor_si128(prev_pixel, pv), one));
-         __m128i out = _mm_add_epi8(rpng_load4_u8(raw + i), avg);
-         rpng_store_pixel_u8(decoded + i, out, bpp);
-         prev_pixel  = out;
+         __m128i avg = _mm_avg_epu8(left, _mm_xor_si128(pv, inv));
+         left = _mm_sub_epi8(avg, rpng_load4_u8(raw + i));
+         rpng_store_pixel_u8(decoded + i, _mm_xor_si128(left, inv), bpp);
       }
    }
    else
@@ -773,12 +770,9 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
       for (; i + 8 <= pitch; i += bpp)
       {
          __m128i pv  = _mm_loadl_epi64((const __m128i*)(prev + i));
-         __m128i avg = _mm_sub_epi8(_mm_avg_epu8(prev_pixel, pv),
-               _mm_and_si128(_mm_xor_si128(prev_pixel, pv), one));
-         __m128i out = _mm_add_epi8(
-               _mm_loadl_epi64((const __m128i*)(raw + i)), avg);
-         _mm_storel_epi64((__m128i*)(decoded + i), out);
-         prev_pixel  = out;
+         __m128i avg = _mm_avg_epu8(left, _mm_xor_si128(pv, inv));
+         left = _mm_sub_epi8(avg, _mm_loadl_epi64((const __m128i*)(raw + i)));
+         rpng_store_wide(decoded + i, _mm_xor_si128(left, inv), bpp);
       }
    }
    if (decoded != raw)
@@ -798,19 +792,21 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
 /* One Paeth pixel, selecting among speculative sums.  The three
  * candidate outputs (r + a) & FF, (r + b) & FF and (r + c) & FF are
  * formed up front: sb and sc do not involve a, so they leave the
- * loop-carried chain entirely, and the final add and mask move off the
+ * loop-carried chain entirely, and the final add moves off the
  * chain as well.  The "don't pick a" test compares pa against
  * min(pb, pc), one comparison instead of two plus an or.  The chain a
  * -> ac -> pb -> min -> compare -> select is nine ops; the plain
  * predictor's is eleven.
  *
+ * The high byte of every input lane is zero. Byte adds wrap the
+ * low byte modulo 256 and leave the high byte clear for packing.
  * SSE2 lacks abs_epi16; max(x, -x) is the standard substitute. */
-/* A macro rather than a function: it takes seven vectors, and 32-bit
+/* A macro rather than a function: it takes four vectors, and 32-bit
  * MSVC - which griffin builds with this path on, retro_environment.h
  * defining __SSE2__ for /arch:SSE2 - passes only three __m128i
  * arguments by value and rejects the rest (C2719).  Every input is read
  * into a temporary before `out` is assigned, so out may name a. */
-#define RPNG_PAETH_STEP_EPI16(out, a, b, c, r, sb, sc, mask) do { \
+#define RPNG_PAETH_STEP_EPI16(out, a, b, c, r) do { \
    __m128i bc_     = _mm_sub_epi16((b), (c)); \
    __m128i ac_     = _mm_sub_epi16((a), (c)); \
    __m128i sm_     = _mm_add_epi16(bc_, ac_); \
@@ -820,9 +816,11 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
    __m128i pc_     = _mm_max_epi16(sm_, _mm_sub_epi16(z_, sm_)); \
    __m128i not_a_  = _mm_cmpgt_epi16(pa_, _mm_min_epi16(pb_, pc_)); \
    __m128i pick_c_ = _mm_cmpgt_epi16(pb_, pc_); \
-   __m128i sa_     = _mm_and_si128(_mm_add_epi16((r), (a)), (mask)); \
-   __m128i bc_sel_ = _mm_or_si128(_mm_andnot_si128(pick_c_, (sb)), \
-                                  _mm_and_si128(   pick_c_, (sc))); \
+   __m128i sa_     = _mm_add_epi8((r), (a)); \
+   __m128i sb_     = _mm_add_epi8((r), (b)); \
+   __m128i sc_     = _mm_add_epi8((r), (c)); \
+   __m128i bc_sel_ = _mm_or_si128(_mm_andnot_si128(pick_c_, sb_), \
+                                  _mm_and_si128(   pick_c_, sc_)); \
    (out)           = _mm_or_si128(_mm_andnot_si128(not_a_, sa_), \
                                   _mm_and_si128(   not_a_, bc_sel_)); \
 } while (0)
@@ -836,9 +834,7 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
  * hold values that are not yet final.  That is harmless: byte j only
  * ever depends on decoded[j-bpp], prev[j] and prev[j-bpp], so lane
  * k < bpp of a step reads lane k of the *previous* step's output, which
- * was final.  Lanes >= bpp feed only lanes >= bpp, and every byte they
- * write is either rewritten by a later step or fixed up by the scalar
- * tail below.
+ * was final.  Lanes >= bpp are discarded before the store.
  *
  * The window is also why the loop guard is i + 4 / i + 8 <= pitch rather
  * than i + bpp <= pitch - reading or writing past the scanline would be
@@ -855,7 +851,6 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
    size_t i                = 0;
    __m128i prev_pixel      = _mm_setzero_si128();  /* decoded[i-bpp] */
    __m128i prev_upper_left = _mm_setzero_si128();  /* prev[i-bpp]    */
-   const __m128i mask      = _mm_set1_epi16(0x00FF);
    /* In-place narrow rows often start with transparent pixels.
     * With both inputs zero, the output and Paeth state stay zero.
     * Sixteen bytes always end on a pixel boundary here. */
@@ -883,12 +878,9 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
       {
          __m128i r    = rpng_load4_u8_to_u16(raw  + i);
          __m128i pv   = rpng_load4_u8_to_u16(prev + i);
-         __m128i sb   = _mm_and_si128(_mm_add_epi16(r, pv), mask);
-         __m128i sc   = _mm_and_si128(_mm_add_epi16(r, prev_upper_left),
-               mask);
          __m128i out;
          RPNG_PAETH_STEP_EPI16(out, prev_pixel, pv,
-               prev_upper_left, r, sb, sc, mask);
+               prev_upper_left, r);
          rpng_store_pixel_u16_to_u8(decoded + i, out, bpp);
          prev_pixel      = out;
          prev_upper_left = pv;
@@ -900,13 +892,10 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
       {
          __m128i r    = rpng_load8_u8_to_u16(raw  + i);
          __m128i pv   = rpng_load8_u8_to_u16(prev + i);
-         __m128i sb   = _mm_and_si128(_mm_add_epi16(r, pv), mask);
-         __m128i sc   = _mm_and_si128(_mm_add_epi16(r, prev_upper_left),
-               mask);
          __m128i out;
          RPNG_PAETH_STEP_EPI16(out, prev_pixel, pv,
-               prev_upper_left, r, sb, sc, mask);
-         rpng_store8_u16_to_u8(decoded + i, out);
+               prev_upper_left, r);
+         rpng_store8_u16_to_u8(decoded + i, out, bpp);
          prev_pixel      = out;
          prev_upper_left = pv;
       }
@@ -938,8 +927,8 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
  * (A row-at-a-time decoder cannot do this, whatever its ISA level.)
  *
  * Window and stride semantics are exactly those of the single-row
- * kernels above: a fixed 4- or 8-byte window stepped by bpp, lanes at
- * or past the stride rewritten by later steps or the scalar tails.
+ * kernels above: a fixed 4- or 8-byte window stepped by bpp, lanes past
+ * the stride discarded.
  * Both rows share the frontier i at loop exit - row 1 trails by one
  * step inside the loop and settles its last window in the epilogue -
  * so both tails resume from i, row 0 first since row 1's tail reads
@@ -949,7 +938,6 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
       size_t pitch, unsigned bpp)
 {
    size_t i           = 0;
-   const __m128i mask = _mm_set1_epi16(0x00FF);
    __m128i a0         = _mm_setzero_si128();
    __m128i c0         = _mm_setzero_si128();
    __m128i a1         = _mm_setzero_si128();
@@ -981,9 +969,7 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
       {
          __m128i b0 = rpng_load4_u8_to_u16(prev);
          __m128i r0 = rpng_load4_u8_to_u16(raw0);
-         __m128i sb = _mm_and_si128(_mm_add_epi16(r0, b0), mask);
-         __m128i sc = _mm_and_si128(_mm_add_epi16(r0, c0), mask);
-         RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0, sb, sc, mask);
+         a0 = _mm_add_epi8(r0, b0);
          rpng_store_pixel_u16_to_u8(dec0, a0, bpp);
          c0  = b0;
          a0p = a0;
@@ -992,24 +978,18 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             __m128i r1;
             b0 = rpng_load4_u8_to_u16(prev + i);
             r0 = rpng_load4_u8_to_u16(raw0 + i);
-            sb = _mm_and_si128(_mm_add_epi16(r0, b0), mask);
-            sc = _mm_and_si128(_mm_add_epi16(r0, c0), mask);
-            RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0, sb, sc, mask);
+            RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0);
             rpng_store_pixel_u16_to_u8(dec0 + i, a0, bpp);
             c0 = b0;
             r1 = rpng_load4_u8_to_u16(raw1 + i - bpp);
-            sb = _mm_and_si128(_mm_add_epi16(r1, a0p), mask);
-            sc = _mm_and_si128(_mm_add_epi16(r1, c1),  mask);
-            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1, sb, sc, mask);
+            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1);
             rpng_store_pixel_u16_to_u8(dec1 + i - bpp, a1, bpp);
             c1  = a0p;
             a0p = a0;
          }
          {
             __m128i r1 = rpng_load4_u8_to_u16(raw1 + i - bpp);
-            __m128i s1 = _mm_and_si128(_mm_add_epi16(r1, a0p), mask);
-            __m128i s2 = _mm_and_si128(_mm_add_epi16(r1, c1),  mask);
-            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1, s1, s2, mask);
+            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1);
             rpng_store_pixel_u16_to_u8(dec1 + i - bpp, a1, bpp);
          }
       }
@@ -1020,10 +1000,8 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
       {
          __m128i b0 = rpng_load8_u8_to_u16(prev);
          __m128i r0 = rpng_load8_u8_to_u16(raw0);
-         __m128i sb = _mm_and_si128(_mm_add_epi16(r0, b0), mask);
-         __m128i sc = _mm_and_si128(_mm_add_epi16(r0, c0), mask);
-         RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0, sb, sc, mask);
-         rpng_store8_u16_to_u8(dec0, a0);
+         a0 = _mm_add_epi8(r0, b0);
+         rpng_store8_u16_to_u8(dec0, a0, bpp);
          c0  = b0;
          a0p = a0;
          for (i = bpp; i + 8 <= pitch; i += bpp)
@@ -1031,25 +1009,19 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             __m128i r1;
             b0 = rpng_load8_u8_to_u16(prev + i);
             r0 = rpng_load8_u8_to_u16(raw0 + i);
-            sb = _mm_and_si128(_mm_add_epi16(r0, b0), mask);
-            sc = _mm_and_si128(_mm_add_epi16(r0, c0), mask);
-            RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0, sb, sc, mask);
-            rpng_store8_u16_to_u8(dec0 + i, a0);
+            RPNG_PAETH_STEP_EPI16(a0, a0, b0, c0, r0);
+            rpng_store8_u16_to_u8(dec0 + i, a0, bpp);
             c0 = b0;
             r1 = rpng_load8_u8_to_u16(raw1 + i - bpp);
-            sb = _mm_and_si128(_mm_add_epi16(r1, a0p), mask);
-            sc = _mm_and_si128(_mm_add_epi16(r1, c1),  mask);
-            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1, sb, sc, mask);
-            rpng_store8_u16_to_u8(dec1 + i - bpp, a1);
+            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1);
+            rpng_store8_u16_to_u8(dec1 + i - bpp, a1, bpp);
             c1  = a0p;
             a0p = a0;
          }
          {
             __m128i r1 = rpng_load8_u8_to_u16(raw1 + i - bpp);
-            __m128i s1 = _mm_and_si128(_mm_add_epi16(r1, a0p), mask);
-            __m128i s2 = _mm_and_si128(_mm_add_epi16(r1, c1),  mask);
-            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1, s1, s2, mask);
-            rpng_store8_u16_to_u8(dec1 + i - bpp, a1);
+            RPNG_PAETH_STEP_EPI16(a1, a1, a0p, c1, r1);
+            rpng_store8_u16_to_u8(dec1 + i - bpp, a1, bpp);
          }
       }
    }
@@ -1079,38 +1051,34 @@ static void rpng_filter_avg_pair(uint8_t *dec0, uint8_t *dec1,
       size_t pitch, unsigned bpp)
 {
    size_t i          = 0;
-   const __m128i one = _mm_set1_epi8(1);
-   __m128i a0        = _mm_setzero_si128();
-   __m128i a1        = _mm_setzero_si128();
-   __m128i a0p       = _mm_setzero_si128();
+   const __m128i inv = _mm_set1_epi8(-1);
+   __m128i a0        = inv;
+   __m128i a1        = inv;
+   __m128i a0p       = inv;
    if (bpp <= 4)
    {
       if (4 <= pitch)
       {
          __m128i b0 = rpng_load4_u8(prev);
-         __m128i av = _mm_sub_epi8(_mm_avg_epu8(a0, b0),
-               _mm_and_si128(_mm_xor_si128(a0, b0), one));
-         a0  = _mm_add_epi8(rpng_load4_u8(raw0), av);
-         rpng_store_pixel_u8(dec0, a0, bpp);
+         __m128i av = _mm_avg_epu8(a0, _mm_xor_si128(b0, inv));
+         a0 = _mm_sub_epi8(av, rpng_load4_u8(raw0));
+         rpng_store_pixel_u8(dec0, _mm_xor_si128(a0, inv), bpp);
          a0p = a0;
          for (i = bpp; i + 4 <= pitch; i += bpp)
          {
             b0 = rpng_load4_u8(prev + i);
-            av = _mm_sub_epi8(_mm_avg_epu8(a0, b0),
-                  _mm_and_si128(_mm_xor_si128(a0, b0), one));
-            a0 = _mm_add_epi8(rpng_load4_u8(raw0 + i), av);
-            rpng_store_pixel_u8(dec0 + i, a0, bpp);
-            av = _mm_sub_epi8(_mm_avg_epu8(a1, a0p),
-                  _mm_and_si128(_mm_xor_si128(a1, a0p), one));
-            a1 = _mm_add_epi8(rpng_load4_u8(raw1 + i - bpp), av);
-            rpng_store_pixel_u8(dec1 + i - bpp, a1, bpp);
+            av = _mm_avg_epu8(a0, _mm_xor_si128(b0, inv));
+            a0 = _mm_sub_epi8(av, rpng_load4_u8(raw0 + i));
+            rpng_store_pixel_u8(dec0 + i, _mm_xor_si128(a0, inv), bpp);
+            av = _mm_avg_epu8(a1, a0p);
+            a1 = _mm_sub_epi8(av, rpng_load4_u8(raw1 + i - bpp));
+            rpng_store_pixel_u8(dec1 + i - bpp, _mm_xor_si128(a1, inv), bpp);
             a0p = a0;
          }
          {
-            __m128i av1 = _mm_sub_epi8(_mm_avg_epu8(a1, a0p),
-                  _mm_and_si128(_mm_xor_si128(a1, a0p), one));
-            a1 = _mm_add_epi8(rpng_load4_u8(raw1 + i - bpp), av1);
-            rpng_store_pixel_u8(dec1 + i - bpp, a1, bpp);
+            __m128i av1 = _mm_avg_epu8(a1, a0p);
+            a1 = _mm_sub_epi8(av1, rpng_load4_u8(raw1 + i - bpp));
+            rpng_store_pixel_u8(dec1 + i - bpp, _mm_xor_si128(a1, inv), bpp);
          }
       }
    }
@@ -1119,32 +1087,25 @@ static void rpng_filter_avg_pair(uint8_t *dec0, uint8_t *dec1,
       if (8 <= pitch)
       {
          __m128i b0 = _mm_loadl_epi64((const __m128i*)prev);
-         __m128i av = _mm_sub_epi8(_mm_avg_epu8(a0, b0),
-               _mm_and_si128(_mm_xor_si128(a0, b0), one));
-         a0  = _mm_add_epi8(_mm_loadl_epi64((const __m128i*)raw0), av);
-         _mm_storel_epi64((__m128i*)dec0, a0);
+         __m128i av = _mm_avg_epu8(a0, _mm_xor_si128(b0, inv));
+         a0 = _mm_sub_epi8(av, _mm_loadl_epi64((const __m128i*)raw0));
+         rpng_store_wide(dec0, _mm_xor_si128(a0, inv), bpp);
          a0p = a0;
          for (i = bpp; i + 8 <= pitch; i += bpp)
          {
             b0 = _mm_loadl_epi64((const __m128i*)(prev + i));
-            av = _mm_sub_epi8(_mm_avg_epu8(a0, b0),
-                  _mm_and_si128(_mm_xor_si128(a0, b0), one));
-            a0 = _mm_add_epi8(
-                  _mm_loadl_epi64((const __m128i*)(raw0 + i)), av);
-            _mm_storel_epi64((__m128i*)(dec0 + i), a0);
-            av = _mm_sub_epi8(_mm_avg_epu8(a1, a0p),
-                  _mm_and_si128(_mm_xor_si128(a1, a0p), one));
-            a1 = _mm_add_epi8(
-                  _mm_loadl_epi64((const __m128i*)(raw1 + i - bpp)), av);
-            _mm_storel_epi64((__m128i*)(dec1 + i - bpp), a1);
+            av = _mm_avg_epu8(a0, _mm_xor_si128(b0, inv));
+            a0 = _mm_sub_epi8(av, _mm_loadl_epi64((const __m128i*)(raw0 + i)));
+            rpng_store_wide(dec0 + i, _mm_xor_si128(a0, inv), bpp);
+            av = _mm_avg_epu8(a1, a0p);
+            a1 = _mm_sub_epi8(av, _mm_loadl_epi64((const __m128i*)(raw1 + i - bpp)));
+            rpng_store_wide(dec1 + i - bpp, _mm_xor_si128(a1, inv), bpp);
             a0p = a0;
          }
          {
-            __m128i av1 = _mm_sub_epi8(_mm_avg_epu8(a1, a0p),
-                  _mm_and_si128(_mm_xor_si128(a1, a0p), one));
-            a1 = _mm_add_epi8(
-                  _mm_loadl_epi64((const __m128i*)(raw1 + i - bpp)), av1);
-            _mm_storel_epi64((__m128i*)(dec1 + i - bpp), a1);
+            __m128i av1 = _mm_avg_epu8(a1, a0p);
+            a1 = _mm_sub_epi8(av1, _mm_loadl_epi64((const __m128i*)(raw1 + i - bpp)));
+            rpng_store_wide(dec1 + i - bpp, _mm_xor_si128(a1, inv), bpp);
          }
       }
    }
@@ -1178,13 +1139,16 @@ static INLINE uint16x4_t rpng_load4_u8_to_u16(const uint8_t *p)
    return vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(v))));
 }
 
-static INLINE void rpng_store4_u16_to_u8(uint8_t *p, uint16x4_t v)
+static INLINE void rpng_store_wide(uint8_t *p, uint8x8_t v, unsigned bpp)
 {
-   /* Narrow 4x16 -> 4x8, reinterpret as u32 lane, then memcpy to dst.
-    * memcpy handles any alignment and compiles to a single str at -O2. */
-   uint8x8_t b    = vmovn_u16(vcombine_u16(v, v));
-   uint32_t  word = vget_lane_u32(vreinterpret_u32_u8(b), 0);
-   memcpy(p, &word, sizeof(word));
+   if (bpp == 8)
+      vst1_u8(p, v);
+   else
+   {
+      uint8_t bytes[8];
+      vst1_u8(bytes, v);
+      memcpy(p, bytes, 6);
+   }
 }
 
 /* u8-lane Sub/Average, mirroring the SSE2 side.  NEON's vhadd_u8 is
@@ -1197,10 +1161,15 @@ static INLINE uint8x8_t rpng_load4_u8(const uint8_t *p)
    return vreinterpret_u8_u32(vdup_n_u32(v));
 }
 
-static INLINE void rpng_store4_u8(uint8_t *p, uint8x8_t v)
+static INLINE void rpng_store4_u8(uint8_t *p, uint8x8_t v, unsigned bpp)
 {
    uint32_t word = vget_lane_u32(vreinterpret_u32_u8(v), 0);
-   memcpy(p, &word, sizeof(word));
+   rpng_store_pixel(p, word, bpp);
+}
+
+static INLINE void rpng_store4_u16_to_u8(uint8_t *p, uint16x4_t v, unsigned bpp)
+{
+   rpng_store4_u8(p, vmovn_u16(vcombine_u16(v, v)), bpp);
 }
 
 static void rpng_filter_sub_prefix1(uint8_t *decoded,
@@ -1293,7 +1262,7 @@ static void rpng_filter_sub_simd(uint8_t *decoded,
       for (; i + 4 <= pitch; i += bpp)
       {
          uint8x8_t out = vadd_u8(rpng_load4_u8(raw + i), prev_pixel);
-         rpng_store4_u8(decoded + i, out);
+         rpng_store4_u8(decoded + i, out, bpp);
          prev_pixel    = out;
       }
    }
@@ -1302,7 +1271,7 @@ static void rpng_filter_sub_simd(uint8_t *decoded,
       for (; i + 8 <= pitch; i += bpp)
       {
          uint8x8_t out = vadd_u8(vld1_u8(raw + i), prev_pixel);
-         vst1_u8(decoded + i, out);
+         rpng_store_wide(decoded + i, out, bpp);
          prev_pixel    = out;
       }
    }
@@ -1326,7 +1295,7 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
          uint8x8_t pv  = rpng_load4_u8(prev + i);
          uint8x8_t out = vadd_u8(rpng_load4_u8(raw + i),
                vhadd_u8(prev_pixel, pv));
-         rpng_store4_u8(decoded + i, out);
+         rpng_store4_u8(decoded + i, out, bpp);
          prev_pixel    = out;
       }
    }
@@ -1337,7 +1306,7 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
          uint8x8_t pv  = vld1_u8(prev + i);
          uint8x8_t out = vadd_u8(vld1_u8(raw + i),
                vhadd_u8(prev_pixel, pv));
-         vst1_u8(decoded + i, out);
+         rpng_store_wide(decoded + i, out, bpp);
          prev_pixel    = out;
       }
    }
@@ -1377,9 +1346,9 @@ static INLINE uint16x8_t rpng_load8_u8_to_u16(const uint8_t *p)
    return vmovl_u8(vld1_u8(p));
 }
 
-static INLINE void rpng_store8_u16_to_u8(uint8_t *p, uint16x8_t v)
+static INLINE void rpng_store8_u16_to_u8(uint8_t *p, uint16x8_t v, unsigned bpp)
 {
-   vst1_u8(p, vmovn_u16(v));
+   rpng_store_wide(p, vmovn_u16(v), bpp);
 }
 
 static INLINE uint16x8_t rpng_paeth_step_u16q(
@@ -1422,7 +1391,7 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
          uint16x4_t sb   = vand_u16(vadd_u16(r, pv),  m4);
          uint16x4_t sc   = vand_u16(vadd_u16(r, pul), m4);
          uint16x4_t out  = rpng_paeth_step_u16(pp, pv, pul, r, sb, sc, m4);
-         rpng_store4_u16_to_u8(decoded + i, out);
+         rpng_store4_u16_to_u8(decoded + i, out, bpp);
          pp  = out;
          pul = pv;
       }
@@ -1437,7 +1406,7 @@ static void rpng_filter_paeth_simd(uint8_t *decoded,
          uint16x8_t sc   = vandq_u16(vaddq_u16(r, prev_upper_left), mask);
          uint16x8_t out  = rpng_paeth_step_u16q(
                prev_pixel, pv, prev_upper_left, r, sb, sc, mask);
-         rpng_store8_u16_to_u8(decoded + i, out);
+         rpng_store8_u16_to_u8(decoded + i, out, bpp);
          prev_pixel      = out;
          prev_upper_left = pv;
       }
@@ -1481,7 +1450,7 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
          uint16x4_t sb = vand_u16(vadd_u16(r0, b0), m4);
          uint16x4_t sc = vand_u16(vadd_u16(r0, c0), m4);
          a0  = rpng_paeth_step_u16(a0, b0, c0, r0, sb, sc, m4);
-         rpng_store4_u16_to_u8(dec0, a0);
+         rpng_store4_u16_to_u8(dec0, a0, bpp);
          c0  = b0;
          a0p = a0;
          for (i = bpp; i + 4 <= pitch; i += bpp)
@@ -1492,13 +1461,13 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             sb = vand_u16(vadd_u16(r0, b0), m4);
             sc = vand_u16(vadd_u16(r0, c0), m4);
             a0 = rpng_paeth_step_u16(a0, b0, c0, r0, sb, sc, m4);
-            rpng_store4_u16_to_u8(dec0 + i, a0);
+            rpng_store4_u16_to_u8(dec0 + i, a0, bpp);
             c0 = b0;
             r1 = rpng_load4_u8_to_u16(raw1 + i - bpp);
             sb = vand_u16(vadd_u16(r1, a0p), m4);
             sc = vand_u16(vadd_u16(r1, c1),  m4);
             a1 = rpng_paeth_step_u16(a1, a0p, c1, r1, sb, sc, m4);
-            rpng_store4_u16_to_u8(dec1 + i - bpp, a1);
+            rpng_store4_u16_to_u8(dec1 + i - bpp, a1, bpp);
             c1  = a0p;
             a0p = a0;
          }
@@ -1507,7 +1476,7 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             uint16x4_t s1 = vand_u16(vadd_u16(r1, a0p), m4);
             uint16x4_t s2 = vand_u16(vadd_u16(r1, c1),  m4);
             a1 = rpng_paeth_step_u16(a1, a0p, c1, r1, s1, s2, m4);
-            rpng_store4_u16_to_u8(dec1 + i - bpp, a1);
+            rpng_store4_u16_to_u8(dec1 + i - bpp, a1, bpp);
          }
       }
    }
@@ -1526,7 +1495,7 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
          uint16x8_t sb = vandq_u16(vaddq_u16(r0, b0), m8);
          uint16x8_t sc = vandq_u16(vaddq_u16(r0, c0), m8);
          a0  = rpng_paeth_step_u16q(a0, b0, c0, r0, sb, sc, m8);
-         rpng_store8_u16_to_u8(dec0, a0);
+         rpng_store8_u16_to_u8(dec0, a0, bpp);
          c0  = b0;
          a0p = a0;
          for (i = bpp; i + 8 <= pitch; i += bpp)
@@ -1537,13 +1506,13 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             sb = vandq_u16(vaddq_u16(r0, b0), m8);
             sc = vandq_u16(vaddq_u16(r0, c0), m8);
             a0 = rpng_paeth_step_u16q(a0, b0, c0, r0, sb, sc, m8);
-            rpng_store8_u16_to_u8(dec0 + i, a0);
+            rpng_store8_u16_to_u8(dec0 + i, a0, bpp);
             c0 = b0;
             r1 = rpng_load8_u8_to_u16(raw1 + i - bpp);
             sb = vandq_u16(vaddq_u16(r1, a0p), m8);
             sc = vandq_u16(vaddq_u16(r1, c1),  m8);
             a1 = rpng_paeth_step_u16q(a1, a0p, c1, r1, sb, sc, m8);
-            rpng_store8_u16_to_u8(dec1 + i - bpp, a1);
+            rpng_store8_u16_to_u8(dec1 + i - bpp, a1, bpp);
             c1  = a0p;
             a0p = a0;
          }
@@ -1552,7 +1521,7 @@ static void rpng_filter_paeth_pair(uint8_t *dec0, uint8_t *dec1,
             uint16x8_t s1 = vandq_u16(vaddq_u16(r1, a0p), m8);
             uint16x8_t s2 = vandq_u16(vaddq_u16(r1, c1),  m8);
             a1 = rpng_paeth_step_u16q(a1, a0p, c1, r1, s1, s2, m8);
-            rpng_store8_u16_to_u8(dec1 + i - bpp, a1);
+            rpng_store8_u16_to_u8(dec1 + i - bpp, a1, bpp);
          }
       }
    }
@@ -1591,20 +1560,20 @@ static void rpng_filter_avg_pair(uint8_t *dec0, uint8_t *dec1,
       {
          uint8x8_t b0 = rpng_load4_u8(prev);
          a0  = vadd_u8(rpng_load4_u8(raw0), vhadd_u8(a0, b0));
-         rpng_store4_u8(dec0, a0);
+         rpng_store4_u8(dec0, a0, bpp);
          a0p = a0;
          for (i = bpp; i + 4 <= pitch; i += bpp)
          {
             b0 = rpng_load4_u8(prev + i);
             a0 = vadd_u8(rpng_load4_u8(raw0 + i), vhadd_u8(a0, b0));
-            rpng_store4_u8(dec0 + i, a0);
+            rpng_store4_u8(dec0 + i, a0, bpp);
             a1 = vadd_u8(rpng_load4_u8(raw1 + i - bpp),
                   vhadd_u8(a1, a0p));
-            rpng_store4_u8(dec1 + i - bpp, a1);
+            rpng_store4_u8(dec1 + i - bpp, a1, bpp);
             a0p = a0;
          }
          a1 = vadd_u8(rpng_load4_u8(raw1 + i - bpp), vhadd_u8(a1, a0p));
-         rpng_store4_u8(dec1 + i - bpp, a1);
+         rpng_store4_u8(dec1 + i - bpp, a1, bpp);
       }
    }
    else
@@ -1613,19 +1582,19 @@ static void rpng_filter_avg_pair(uint8_t *dec0, uint8_t *dec1,
       {
          uint8x8_t b0 = vld1_u8(prev);
          a0  = vadd_u8(vld1_u8(raw0), vhadd_u8(a0, b0));
-         vst1_u8(dec0, a0);
+         rpng_store_wide(dec0, a0, bpp);
          a0p = a0;
          for (i = bpp; i + 8 <= pitch; i += bpp)
          {
             b0 = vld1_u8(prev + i);
             a0 = vadd_u8(vld1_u8(raw0 + i), vhadd_u8(a0, b0));
-            vst1_u8(dec0 + i, a0);
+            rpng_store_wide(dec0 + i, a0, bpp);
             a1 = vadd_u8(vld1_u8(raw1 + i - bpp), vhadd_u8(a1, a0p));
-            vst1_u8(dec1 + i - bpp, a1);
+            rpng_store_wide(dec1 + i - bpp, a1, bpp);
             a0p = a0;
          }
          a1 = vadd_u8(vld1_u8(raw1 + i - bpp), vhadd_u8(a1, a0p));
-         vst1_u8(dec1 + i - bpp, a1);
+         rpng_store_wide(dec1 + i - bpp, a1, bpp);
       }
    }
    {
@@ -2919,64 +2888,10 @@ static void rpng_reverse_filter_deinit(struct rpng_process *pngp)
 {
    if (!pngp)
       return;
-   /* The scanline buffers are views of pngp->lines, which outlives the
-    * pass and goes back with the rest of the process. */
-   pngp->scratch[0] = NULL;
-   pngp->scratch[1] = NULL;
-   pngp->scratch[2] = NULL;
    pngp->prev_line  = NULL;
 
    pngp->flags           &= ~RPNG_PROCESS_FLAG_PASS_INITIALIZED;
    pngp->h                = 0;
-}
-
-/* Scalar filters and exact-width SIMD stores need only the zero
- * predecessor. Other SIMD strides can need two destinations as well. */
-static INLINE bool rpng_needs_scratch(unsigned bpp)
-{
-#if defined(RPNG_SIMD_SSE2)
-   return bpp == 3 || bpp == 6;
-#elif defined(RPNG_SIMD_NEON)
-   return bpp != 4 && bpp != 8;
-#else
-   (void)bpp;
-   return false;
-#endif
-}
-
-/* Up and the prefix Sub kernels can overwrite their input even
- * at strides where the other SIMD filters need separate lines. */
-static INLINE bool rpng_filter_needs_scratch(unsigned filter, unsigned bpp)
-{
-   return filter != PNG_FILTER_NONE && filter != PNG_FILTER_UP
-         && (filter != PNG_FILTER_SUB || bpp == 3 || bpp == 6)
-         && rpng_needs_scratch(bpp);
-}
-
-static bool rpng_lines_reserve(struct rpng_process *pngp, size_t pitch,
-      unsigned bpp)
-{
-   uint8_t *nb;
-   size_t bytes = pitch;
-   if (rpng_needs_scratch(bpp))
-   {
-      if (pitch > SIZE_MAX / 3)
-         return false;
-      bytes *= 3;
-   }
-   if (pngp->lines_cap >= bytes)
-      return true;
-   rpng_pool_give(pngp->pool, RPNG_POOL_LINES, pngp->lines,
-         pngp->lines_cap);
-   pngp->lines     = NULL;
-   pngp->lines_cap = 0;
-   if (   !(nb = (uint8_t*)rpng_pool_take(pngp->pool, RPNG_POOL_LINES,
-               bytes))
-       && !(nb = (uint8_t*)malloc(bytes)))
-      return false;
-   pngp->lines     = nb;
-   pngp->lines_cap = bytes;
-   return true;
 }
 
 /* Pixels in Adam7 pass p of an image, 0 if the pass is empty. */
@@ -3007,16 +2922,6 @@ static int rpng_reverse_filter_init(const struct png_ihdr *ihdr,
       pngp->pass_height = (ihdr->height - rpng_passes[pngp->pass_pos].y +
             rpng_passes[pngp->pass_pos].stride_y - 1) / rpng_passes[pngp->pass_pos].stride_y;
 
-      /* Every pass's scanlines fit the image's own pitch: reserve the
-       * line buffers at that once, before the first and smallest pass,
-       * rather than regrowing them pass by pass. */
-      {
-         unsigned full_pitch = 0, bpp = 0;
-         rpng_pass_geom(ihdr, ihdr->width, ihdr->height,
-               &bpp, &full_pitch, NULL);
-         if (!rpng_lines_reserve(pngp, full_pitch, bpp))
-            return -1;
-      }
       /* Pass 7 (x 0, stride 1) is whole image rows - every odd one - so
        * it is unfiltered straight into them (adam7_iterate) and needs no
        * buffer: that is half the image not written twice.  Passes 1-6
@@ -3422,9 +3327,6 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
       const struct png_ihdr *ihdr,
       struct rpng_process *pngp, unsigned filter)
 {
-   /* Decode in place when stores leave the next raw pixel intact.
-    * Wider stores at overlapping strides use alternating scratch
-    * lines. Direct RGBA instead goes straight to the output. */
    uint8_t       *dec    = pngp->inflate_buf;
    const uint8_t *raw    = pngp->inflate_buf;
    int            direct = rpng_unfilter_direct(ihdr, pngp);
@@ -3433,14 +3335,6 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
 #endif
    if (direct)
       dec = (uint8_t*)data;
-#if defined(RPNG_SIMD_SSE2) || defined(RPNG_SIMD_NEON)
-   else if (rpng_filter_needs_scratch(filter, pngp->bpp))
-   {
-      pngp->scratch_cur = (pngp->scratch_cur + 1) % 3;
-      dec = pngp->scratch[pngp->scratch_cur];
-   }
-#endif
-
    switch (filter)
    {
       case PNG_FILTER_NONE:
@@ -3448,6 +3342,13 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
             memcpy(dec, raw, pngp->pitch);
          break;
       case PNG_FILTER_SUB:
+#ifdef RPNG_SSSE3
+         if (pngp->ssse3 && (pngp->bpp == 3 || pngp->bpp == 6))
+         {
+            rpng_sub_rgb(dec, pngp->pitch, pngp->bpp);
+            break;
+         }
+#endif
 #if defined(RPNG_SIMD_SSE2) || defined(RPNG_SIMD_NEON)
          rpng_filter_sub_simd(dec, raw, pngp->pitch, pngp->bpp);
          break;
@@ -3482,6 +3383,17 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
          rpng_filter_up(dec, raw, pngp->prev_line, pngp->pitch);
          break;
       case PNG_FILTER_AVERAGE:
+         if (!pngp->prev_line)
+         {
+            /* The upper neighbour is zero. Read each sample before
+             * overwriting it, even at RGB strides of three or six. */
+            size_t j;
+            if (dec != raw)
+               memcpy(dec, raw, pngp->bpp);
+            for (j = pngp->bpp; j < pngp->pitch; j++)
+               dec[j] = (uint8_t)(raw[j] + (dec[j - pngp->bpp] >> 1));
+            break;
+         }
 #if defined(RPNG_SIMD_SSE2) || defined(RPNG_SIMD_NEON)
          rpng_filter_avg_simd(dec, raw, pngp->prev_line,
                pngp->pitch, pngp->bpp);
@@ -3523,38 +3435,6 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
    return IMAGE_PROCESS_NEXT;
 }
 
-/* Only Average needs an explicit zero predecessor. On the first
- * row of a pass Up adds nothing and Paeth picks the left byte. */
-static int rpng_prepare_filter(struct rpng_process *pngp, unsigned filter)
-{
-   if (!pngp->prev_line)
-   {
-      if (filter == PNG_FILTER_UP)
-         return PNG_FILTER_NONE;
-      if (filter == PNG_FILTER_PAETH)
-         filter = PNG_FILTER_SUB;
-   }
-   if ((pngp->prev_line || filter != PNG_FILTER_AVERAGE)
-         && !rpng_filter_needs_scratch(filter, pngp->bpp))
-      return (int)filter;
-
-   if (!rpng_lines_reserve(pngp, pngp->pitch, pngp->bpp))
-      return -1;
-   pngp->scratch[0] = pngp->lines;
-   if (rpng_needs_scratch(pngp->bpp))
-   {
-      pngp->scratch[1] = pngp->lines + pngp->pitch;
-      pngp->scratch[2] = pngp->scratch[1] + pngp->pitch;
-   }
-   pngp->scratch_cur = 0;
-   if (!pngp->prev_line)
-   {
-      memset(pngp->scratch[0], 0, pngp->pitch);
-      pngp->prev_line = pngp->scratch[0];
-   }
-   return (int)filter;
-}
-
 static int rpng_reverse_filter_regular_iterate(
       const struct png_ihdr *ihdr,
       struct rpng_process *pngp)
@@ -3564,12 +3444,12 @@ static int rpng_reverse_filter_regular_iterate(
    if (pngp->h >= ihdr->height)
       goto end;
    filter = *pngp->inflate_buf;
-   if (filter != PNG_FILTER_NONE && !pngp->scratch[0])
+   if (!pngp->prev_line)
    {
-      int first = rpng_prepare_filter(pngp, filter);
-      if (first < 0)
-         return IMAGE_PROCESS_ERROR;
-      filter = (unsigned)first;
+      if (filter == PNG_FILTER_UP)
+         filter = PNG_FILTER_NONE;
+      else if (filter == PNG_FILTER_PAETH)
+         filter = PNG_FILTER_SUB;
    }
 #if defined(RPNG_HAVE_PAIR_KERNELS)
    /* Wavefront pair: when the next two scanlines are fully inflated,
@@ -3583,7 +3463,8 @@ static int rpng_reverse_filter_regular_iterate(
     * Contiguity: the ring recycles only at whole-line boundaries, so
     * two lines are contiguous unless the second would start past the
     * ring end. */
-   if (   (filter == PNG_FILTER_PAETH || filter == PNG_FILTER_AVERAGE)
+   if (   pngp->prev_line
+       && (filter == PNG_FILTER_PAETH || filter == PNG_FILTER_AVERAGE)
        && pngp->h + 2 <= ihdr->height)
    {
       size_t line = (size_t)pngp->pitch + 1;
@@ -3600,28 +3481,16 @@ static int rpng_reverse_filter_regular_iterate(
             uint8_t *dec0;
             uint8_t *dec1;
             int direct   = rpng_unfilter_direct(ihdr, pngp);
-            int in_place = !direct && !rpng_needs_scratch(pngp->bpp);
             if (direct)
             {
                /* Straight into the two output rows */
                dec0 = (uint8_t*)pngp->out_cursor;
                dec1 = (uint8_t*)(pngp->out_cursor + pngp->out_stride);
             }
-            else if (in_place)
-            {
-               /* Pixel-width stores can decode in the ring. */
-               dec0 = pngp->inflate_buf + 1;
-               dec1 = dec0 + line;
-            }
             else
             {
-               /* Stride < window: wide stores would clobber raw, so
-                * take the next two free scratch lines. */
-               unsigned i0 = (pngp->scratch_cur + 1) % 3;
-               unsigned i1 = (pngp->scratch_cur + 2) % 3;
-               dec0 = pngp->scratch[i0];
-               dec1 = pngp->scratch[i1];
-               pngp->scratch_cur = i1;
+               dec0 = pngp->inflate_buf + 1;
+               dec1 = dec0 + line;
             }
             if (filter == PNG_FILTER_PAETH)
                rpng_filter_paeth_pair(dec0, dec1, raw0, raw1,
@@ -3635,9 +3504,6 @@ static int rpng_reverse_filter_regular_iterate(
                      dec0);
                rpng_reverse_filter_convert(pngp->out_cursor + pngp->out_stride,
                      ihdr, pngp, dec1);
-            }
-            if (in_place)
-            {
                /* Release the line the pair's first row used as prev
                 * and the first row itself; the second row is the new
                 * prev and stays held so the ring cannot recycle its
@@ -3647,7 +3513,7 @@ static int rpng_reverse_filter_regular_iterate(
             }
             else
             {
-               /* Scratch or output lines need no ring protection:
+               /* Output lines need no ring protection:
                 * release both raw lines and anything held. */
                pngp->restore_buf_size += pngp->held + 2 * line;
                pngp->held              = 0;
@@ -3673,7 +3539,7 @@ static int rpng_reverse_filter_regular_iterate(
    /* Consume-late: a line unfiltered in place is the next line's
     * prev, living in the ring, so the previously held line is
     * released and this one held in its stead.  A line decoded into
-    * scratch needs no ring protection: release it and any held line
+    * output needs no ring protection: release it and any held line
     * at once. */
    if (pngp->prev_line == pngp->inflate_buf)
    {
@@ -3951,16 +3817,19 @@ static int rpng_load_image_argb_process_inflate_init(
       size_t free_sp = flat ? contig
          : process->ring_size - (rel - process->restore_buf_size);
       size_t bound   = process->avail_out;
-      /* A single IDAT fitting the ring can finish without copying
-       * inflate history. Direct RGBA unfiltering retains the previous
-       * row in the output, leaving the raw ring intact for history.
-       * Keep each step bounded to two slices plus tags. */
-      if (bound > RPNG_INFLATE_SLICE + 1024
+      /* Direct RGBA unfilters into separate pixels. A complete raw
+       * ring can double as inflate history across any number of fills.
+       * If pixels share the ring allocation, require the full input
+       * up front so no partial fill is unfiltered over live history. */
+      bool direct_ring = !rpng->rows && !flat
+         && process->ring_size <= 2 * RPNG_INFLATE_SLICE + 1024
+         && (process->inflate_alloc ||
+               ((rpng->flags & RPNG_FLAG_HAS_IEND) && !rpng->idat_base))
+         && rpng_unfilter_direct(&rpng->ihdr, process);
+      if (bound > RPNG_INFLATE_SLICE + 1024 && !direct_ring
             && (rpng->rows || rpng->ihdr.interlace || rpng->idat_buf.n != 1
                || process->ring_size > 2 * RPNG_INFLATE_SLICE + 1024
-               || (process->inflate_buf_size > process->ring_size
-                  && (process->inflate_buf_size > 2 * process->ring_size
-                     || !rpng_unfilter_direct(&rpng->ihdr, process)))))
+               || process->inflate_buf_size > process->ring_size))
          bound = RPNG_INFLATE_SLICE;
       if (bound > contig)
          bound = contig;
@@ -3969,14 +3838,20 @@ static int rpng_load_image_argb_process_inflate_init(
       slice = (uint32_t)bound;
       if (!slice)  /* ring momentarily full; filters must drain first */
          return 0;
-      process->stream_backend->set_out(process->stream,
-            process->inflate_base + wpos, slice);
-      if (!process->inflated_total && slice == process->ring_size
-            && process->inflate_buf_size > slice && rpng->idat_buf.n == 1
-            && !rpng->rows && !rpng->ihdr.interlace
-            && rpng_unfilter_direct(&rpng->ihdr, process)
-            && process->stream_backend->define)
-         process->stream_backend->define(process->stream, "output_ring", slice);
+      /* A partial fill only exhausted the input span. Continue in the
+       * same backend output until it reaches the ring boundary. */
+      if (!process->borrowed_end || process->inflated_total == process->borrowed_end)
+      {
+         process->stream_backend->set_out(process->stream,
+               process->inflate_base + wpos, slice);
+         if (process->borrowed_end ||
+               (!process->inflated_total && direct_ring
+                && slice == process->ring_size && slice >= RPNG_INFLATE_SLICE
+                && process->stream_backend->define
+                && process->stream_backend->define(process->stream,
+                      "output_ring", slice)))
+            process->borrowed_end = process->inflated_total + slice;
+      }
    }
 
    zstatus = process->stream_backend->trans(
@@ -4316,21 +4191,17 @@ static bool rpng_idat_append_span(struct idat_spans *sp,
 }
 
 /* The process's buffers, back to the pool (or freed, without one):
- * the per-pass output, the scanline buffers and the inflate window may
+ * the per-pass output and the inflate window may
  * all still be live when a decode is abandoned or fails. */
 static void rpng_process_give_back(struct rpng_process *p)
 {
    rpng_pool_give(p->pool, RPNG_POOL_PASS, p->pass_buf,
          p->pass_cap * sizeof(uint32_t));
-   rpng_pool_give(p->pool, RPNG_POOL_LINES, p->lines, p->lines_cap);
    if (p->inflate_alloc)
       rpng_pool_give(p->pool, RPNG_POOL_RING, p->inflate_base, p->inflate_alloc);
    p->data       = NULL;   /* a view of pass_buf */
    p->pass_buf   = NULL;
    p->pass_cap   = 0;
-   p->lines      = NULL;
-   p->lines_cap  = 0;
-   p->scratch[0] = p->scratch[1] = p->scratch[2] = NULL;
    p->inflate_base = NULL;
 }
 
@@ -4440,6 +4311,17 @@ static struct rpng_process *rpng_process_init(rpng_t *rpng,
       process->ring_size = k * line;
       if (process->ring_size > process->inflate_buf_size)
          process->ring_size = process->inflate_buf_size;
+   }
+
+   /* Direct RGBA holds its previous line in the output. One slice
+    * rounded up to whole lines is enough, including the inflater's
+    * 64 KiB minimum. Preserve layouts that already avoid allocation. */
+   if (!rpng->rows && process->inflate_buf_size > process->ring_size
+         && rpng_unfilter_direct(&rpng->ihdr, process)
+         && !rpng_ring_in_output(rpng, process))
+   {
+      size_t line = (size_t)rpng->ihdr.width * 4 + 1;
+      process->ring_size = (1 + (RPNG_INFLATE_SLICE - 1) / line) * line;
    }
 
    if (!(process->stream = rpng_pool_take_stream(rpng->pool,
@@ -5040,6 +4922,29 @@ void rpng_lend_cms(rpng_t *rpng, const image_cms_t *cms)
       rpng->cms_lent = cms;
 }
 
+/* Fragmented input can leave one row ready just before its partner.
+ * Wait only when both rows fit contiguously without recycling a
+ * held predecessor, and their known filter tags agree. */
+static INLINE bool rpng_pair_incomplete(const struct rpng_process *p,
+      size_t ready, size_t line)
+{
+#if defined(RPNG_HAVE_PAIR_KERNELS)
+   if (p->avail_out && line <= (p->ring_size - p->held) / 2
+         && ready < 2 * line
+         && p->ring_size - (size_t)(p->inflate_buf - p->inflate_base) >= 2 * line)
+   {
+      unsigned filter = p->inflate_buf[0];
+      return p->h && (filter == PNG_FILTER_AVERAGE || filter == PNG_FILTER_PAETH)
+         && (ready == line || p->inflate_buf[line] == filter);
+   }
+#else
+   (void)p;
+   (void)ready;
+   (void)line;
+#endif
+   return false;
+}
+
 int rpng_process_image(rpng_t *rpng,
       void **_data, size_t len, unsigned *width, unsigned *height,
       bool supports_rgba)
@@ -5138,22 +5043,26 @@ int rpng_process_image(rpng_t *rpng,
       return ret;
    }
 
-   /* A scanline is one filter byte plus pitch bytes; pull one inflate
-    * slice when the next one has not fully arrived.  held bytes are
-    * already unfiltered in place - they lag restore_buf_size only to
-    * keep their ring slot out of the recycling window - so they do
-    * not count as an available raw line. */
-   if (   !(rpng->process->flags & RPNG_PROCESS_FLAG_INFLATE_INITIALIZED)
-       &&   rpng->process->total_out - rpng->process->restore_buf_size
-              - rpng->process->held
-          < (size_t)rpng->process->pitch + 1)
+   /* A held row is already unfiltered and only protects its ring
+    * slot. Count the raw rows still available to the filter. */
+   if (!(rpng->process->flags & RPNG_PROCESS_FLAG_INFLATE_INITIALIZED))
    {
-      if (rpng_load_image_argb_process_inflate_init(rpng, data) == -1)
-         goto error;
-      if (   rpng->process->total_out - rpng->process->restore_buf_size
-               - rpng->process->held
-           < (size_t)rpng->process->pitch + 1)
-         return IMAGE_PROCESS_NEXT;
+      struct rpng_process *p = rpng->process;
+      size_t line = (size_t)p->pitch + 1;
+      size_t ready = p->total_out - p->restore_buf_size - p->held;
+      bool streaming = !rpng->rows && !rpng->idat_base
+         && !(rpng->flags & RPNG_FLAG_HAS_IEND);
+      if (ready < line || (streaming && p->avail_in
+               && rpng_pair_incomplete(p, ready, line)))
+      {
+         if (rpng_load_image_argb_process_inflate_init(rpng, data) == -1)
+            goto error;
+         ready = p->total_out - p->restore_buf_size - p->held;
+         if (ready < line)
+            return IMAGE_PROCESS_NEXT;
+         if (streaming && !p->avail_in && rpng_pair_incomplete(p, ready, line))
+            return IMAGE_PROCESS_NEXT;
+      }
    }
 
    /* Indexed images already have their output palette. Expand a
@@ -5355,8 +5264,7 @@ void rpng_free(rpng_t *rpng)
    {
       /* An externally abandoned decode (cancelled task) is torn down
        * here at an arbitrary machine state: the per-pass output and
-       * the scanline buffers may still be live alongside the inflate
-       * window. */
+       * the inflate window may still be live. */
       rpng_process_give_back(rpng->process);
       if (rpng->process->stream)
       {

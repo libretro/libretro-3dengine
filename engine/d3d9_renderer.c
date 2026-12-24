@@ -640,7 +640,7 @@ static void d9_draw_pass(const struct render_frame *frame,
 
    /* Depth from 0, and pixel centers where everyone else has them:
     * Direct3D 9's are at whole coordinates. */
-   m3d_scaling(&clip, 1.0f, 1.0f, 0.5f);
+   matrix_4x4_scale(clip, 1.0f, 1.0f, 0.5f);
    MAT_ELEM_4X4(clip, 2, 3) = 0.5f;
    MAT_ELEM_4X4(clip, 0, 3) = -1.0f / pass->width;
    MAT_ELEM_4X4(clip, 1, 3) = 1.0f / pass->height;
