@@ -1,0 +1,51 @@
+name: Metal
+
+# Whether Apple's Metal takes the AIR in engine/shaders/mesh_air.h, and draws
+# with it what the other renderers draw
+
+on:
+  push:
+    paths:
+      - '**.c'
+      - '**.h'
+      - 'Makefile*'
+      - 'engine/shaders/**'
+      - '.github/workflows/metal.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    name: The example files on a Mac's GPU
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" platform=osx
+          cc -Ilibretro-common/include tools/metal_test.c -o metal_test \
+            -framework Metal -framework Foundation -lobjc
+
+      - name: Draw and compare
+        run: |
+          rc=0
+          MTL_DEBUG_LAYER=1 ./metal_test ./3dengine_libretro.dylib assets || rc=$?
+          if [ "$rc" = 77 ]; then
+            echo "::warning::no Metal device on this runner; nothing was drawn"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Keep the frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-frames
+          path: metal_test_*.ppm
+          if-no-files-found: ignore
