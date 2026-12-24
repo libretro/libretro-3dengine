@@ -1,0 +1,130 @@
+# Libretro 3DEngine
+
+A small libretro core for viewing 3D models, walking around in 3D scenes and looking at images on a field of cubes. It is meant for developers: a reference for writing hardware-rendered libretro cores, and a way to check a frontend's hardware rendering.
+
+It is written in C89 and builds with no dependencies beyond the compiler and the platform's own graphics SDK or library. Everything else it needs, the Vulkan headers and the parts of libretro-common it uses, is in the tree.
+
+## What it opens
+
+| Content | What you get |
+| --- | --- |
+| `.obj` | **Model viewer**: turn and scale a Wavefront model |
+| `.mtl` | **Scene walker**: walk and jump around in the `.obj` of the same name next to it, with collision detection |
+| `.png`, `.jpg` | **Image viewer**: the image as a backdrop and on a grid of cubes you fly through |
+
+To try it, load `assets/example-model/box.obj`, `assets/example-model/box.mtl` or `assets/blockDiamond.png`.
+
+A model's textures can be PNG, JPEG, TGA or DDS files. Faces are drawn as single triangles, so export models triangulated.
+
+## Graphics APIs
+
+| | Model viewer, scene walker | Image viewer | Shaders |
+| --- | --- | --- | --- |
+| OpenGL, OpenGL ES 2 | yes | yes | GLSL, compiled when the core starts |
+| Vulkan | yes | no | SPIR-V, precompiled |
+| Direct3D 9 | yes | no | HLSL, compiled when the core starts |
+| Direct3D 11 | yes | no | DXBC, precompiled |
+| Direct3D 12 | yes | no | DXIL, precompiled |
+
+The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. The image viewer always asks for OpenGL.
+
+## Controls
+
+**Model viewer**
+
+| Input | Action |
+| --- | --- |
+| D-pad, left stick | Turn the model |
+| A, B, right stick up/down | Scale the model |
+
+**Scene walker**
+
+| Input | Action |
+| --- | --- |
+| Left stick | Walk and strafe |
+| Right stick | Look around |
+| D-pad up/down | Walk; with X held, look up and down |
+| D-pad left/right | Turn |
+| L, R | Strafe |
+| B | Jump |
+| Y (hold) | Move and turn faster, with the buttons |
+
+**Image viewer**
+
+| Input | Action |
+| --- | --- |
+| Mouse, right stick | Look around |
+| D-pad | Fly and strafe |
+
+**Lighting, in all of them**
+
+| Input | Action |
+| --- | --- |
+| L2, R2, R3 | Raise the red, green or blue of the ambient light |
+| Start (hold) | Change the X, Y or Z of the light itself instead |
+| Select (hold) | Lower instead of raise |
+
+## Core options
+
+| Option | Applies to |
+| --- | --- |
+| Internal resolution | All |
+| Cube size | Image viewer: the number of cubes along each edge of the grid |
+| Cube stride | Image viewer: the distance between cubes |
+| Discard hack | Model viewer: cut out texels that are more than half transparent |
+| VR | Scene walker: stereo with head tracking, on a frontend and headset that support it |
+| Camera, camera framebuffer type | Image viewer: show the camera's picture instead of the image (OpenGL only) |
+| Sensor | Image viewer: look around with the accelerometer |
+| Location, its camera control and on-screen position | Scene walker and image viewer: move with the device's location |
+
+Turning the camera, sensor or location on or off takes effect the next time content is loaded.
+
+## Building
+
+```
+git clone https://github.com/libretro/libretro-3dengine
+cd libretro-3dengine
+make
+```
+
+This makes `3dengine_libretro.so`, `.dll` or `.dylib`.
+
+| Target | Command | Graphics APIs |
+| --- | --- | --- |
+| Linux | `make` | OpenGL, Vulkan |
+| Linux, OpenGL ES 2 | `make platform=unix-gles` | OpenGL ES 2, Vulkan |
+| Windows (MinGW) | `make` | OpenGL, Vulkan, Direct3D 9, 11 and 12 |
+| macOS | `make` | OpenGL |
+| Android | `ndk-build` | OpenGL ES 2, Vulkan |
+
+The Makefile also has targets for iOS, tvOS, webOS, Emscripten, Switch 2 and older versions of MSVC.
+
+Options for `make`:
+
+- `DEBUG=1` builds without optimization and with debug information.
+- `C89_BUILD=1` builds as strict C89 and makes any deviation from it an error. Use it before sending a change.
+- `HAVE_VULKAN`, `HAVE_D3D9`, `HAVE_D3D11` and `HAVE_D3D12` turn a renderer on with `1` or off with `0`.
+
+### Shaders
+
+`engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11 and Direct3D 12, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh` and commit the result. It needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`; a normal build needs none of them. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
+
+## Finding your way around
+
+| Path | Contents |
+| --- | --- |
+| `libretro.c` | The libretro API, core options and the choice of graphics API |
+| `program/modelviewer.c` | Model viewer and scene walker |
+| `program/instancingviewer.c` | Image viewer |
+| `engine/renderer.h` | The interface every renderer implements |
+| `engine/*_renderer.c` | The renderers, one for each API |
+| `engine/obj.c` | The `.obj` and `.mtl` parser |
+| `engine/texture.c` | Image loading, through libretro-common |
+| `helpers/` | Collision detection and location math |
+| `libretro-common/` | Copied from RetroArch; make changes there first |
+
+For an example of a hardware-rendered core with threaded video in mind, start with `engine/renderer.h` and one of the renderers. Vertices and decoded images are written straight into memory the GPU can read, and on Vulkan and Direct3D the finished frame is handed to the frontend without a copy where its interface allows it.
+
+## License
+
+GNU General Public License, version 3 or later. See [license](license). The files in `libretro-common` and `include` have licenses of their own, stated in each.
