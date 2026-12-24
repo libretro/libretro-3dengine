@@ -116,6 +116,7 @@ struct dk_ren_part
    uint32_t part_count;
    uint32_t part_first_instance;
    uint32_t part_num_instances;
+   bool part_blend;
 };
 
 /* A frame's image and what draws it, one per sync index */
@@ -364,7 +365,8 @@ static bool dk_ren_texture_compressed(struct dk_ren_texture *tex,
    return true;
 }
 
-static bool dk_ren_texture_load(struct dk_ren_texture *tex, const char *path)
+static bool dk_ren_texture_load(struct dk_ren_texture *tex, const char *path,
+      bool *translucent)
 {
    struct texture_sink sink;
    struct texture_image img;
@@ -385,6 +387,7 @@ static bool dk_ren_texture_load(struct dk_ren_texture *tex, const char *path)
       else if (!texture_decompress(&img, &sink))
          result = TEXTURE_FAILED;
    }
+   *translucent = sink.translucent;
    if (result == TEXTURE_FAILED)
       dk_ren_memory_free(&tex->tex_upload);
    return tex->tex_upload.mem_block != NULL;
@@ -559,7 +562,7 @@ static bool dk_ren_create_parts(const struct obj_scene *scene,
       struct dk_ren_part *out     = &dk_ren.parts[i];
       uint64_t offset             = materials + i * DK_REN_MATERIAL_STRIDE;
 
-      render_fill_material(&material, &part->material);
+      render_fill_material(&material, scene, part, loaded);
       memcpy(map + offset, &material, sizeof(material));
       render_pick_textures(scene, part, loaded, &maps[0], &maps[1]);
       for (j = 0; j < 2; j++)
@@ -569,6 +572,7 @@ static bool dk_ren_create_parts(const struct obj_scene *scene,
       out->part_count          = part->count;
       out->part_first_instance = part->first_instance;
       out->part_num_instances  = part->num_instances;
+      out->part_blend          = render_part_blends(scene, part);
    }
    return true;
 }
@@ -632,7 +636,8 @@ static bool dk_ren_load_textures(const struct obj_scene *scene,
       if (     !scene->textures[i].used
             || !obj_texture_path(&scene->textures[i], path, sizeof(path)))
          continue;
-      loaded[i] = dk_ren_texture_load(&dk_ren.textures[i], path);
+      loaded[i] = dk_ren_texture_load(&dk_ren.textures[i], path,
+            &scene->textures[i].translucent);
       if (!loaded[i] && log_cb)
          log_cb(RETRO_LOG_ERROR, "[deko3d] Failed to load texture: %s\n",
                path);
@@ -930,6 +935,7 @@ static void dk_ren_bind_state(DkCmdBuf cmd, enum render_mode mode)
    const DkShader *shaders[2];
    DkRasterizerState rasterizer;
    DkColorState color;
+   DkBlendState blend;
    DkColorWriteState color_write;
    DkDepthStencilState depth;
    DkBufExtents buffers[2];
@@ -941,13 +947,19 @@ static void dk_ren_bind_state(DkCmdBuf cmd, enum render_mode mode)
    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
 
    /* What the other renderers ask for: back faces culled, front ones
-    * being counterclockwise, no blending, and the nearer wins. */
+    * being counterclockwise, the nearer wins, and no blending until a
+    * part needs it. */
    dkRasterizerStateDefaults(&rasterizer);
    dkColorStateDefaults(&color);
    dkColorWriteStateDefaults(&color_write);
    dkDepthStencilStateDefaults(&depth);
    dkCmdBufBindRasterizerState(cmd, &rasterizer);
    dkCmdBufBindColorState(cmd, &color);
+   dkBlendStateDefaults(&blend);
+   dkBlendStateSetFactors(&blend,
+         DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha,
+         DkBlendFactor_One, DkBlendFactor_InvSrcAlpha);
+   dkCmdBufBindBlendStates(cmd, 0, &blend, 1);
    dkCmdBufBindColorWriteState(cmd, &color_write);
    dkCmdBufBindDepthStencilState(cmd, &depth);
 
@@ -971,11 +983,20 @@ static void dk_ren_bind_state(DkCmdBuf cmd, enum render_mode mode)
          uniforms + DK_REN_TRANSFORM_SIZE, (uint32_t)DK_REN_LIGHTING_SIZE);
 }
 
+static void dk_ren_enable_blend(DkCmdBuf cmd, bool enable)
+{
+   DkColorState color;
+   dkColorStateDefaults(&color);
+   dkColorStateSetBlendEnable(&color, 0, enable);
+   dkCmdBufBindColorState(cmd, &color);
+}
+
 static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i;
    struct render_draw draw;
+   bool blended = false;
    DkViewport viewport;
    DkScissor scissor;
    math_matrix_4x4 clip;
@@ -1017,6 +1038,11 @@ static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
          dkCmdBufBindTextures(cmd, DkStage_Fragment, DK_REN_TEXTURE_DIFFUSE,
                part->part_maps, 2);
       bound = part;
+      if (blended != (part->part_blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         dk_ren_enable_blend(cmd, blended);
+      }
       dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment,
             DK_REN_UNIFORM_MATERIAL, part->part_material,
             (uint32_t)DK_REN_MATERIAL_STRIDE);
@@ -1025,6 +1051,8 @@ static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
             part->part_num_instances, part->part_first + draw.first,
             part->part_first_instance);
    }
+   if (blended)
+      dk_ren_enable_blend(cmd, false);
 }
 
 static void dk_ren_draw(struct dk_ren_slot *slot,

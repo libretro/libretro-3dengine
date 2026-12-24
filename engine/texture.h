@@ -40,6 +40,8 @@ struct texture_sink
    bool mipmap;          /* the renderer wants mips and makes them */
    bool want_compressed; /* it can sample BCn: a file with mips of its
                           * own then comes as TEXTURE_COMPRESSED */
+   bool translucent;     /* set by texture_load(): not all of the image is
+                          * opaque */
 };
 
 enum texture_result
@@ -51,12 +53,12 @@ enum texture_result
 };
 
 enum texture_result texture_load(const char *path,
-      const struct texture_sink *sink, struct texture_image *img);
+      struct texture_sink *sink, struct texture_image *img);
 
 /* A BCn image after all, for a renderer that turns out not to take its
  * format: decodes it into the sink and frees it. */
 bool texture_decompress(struct texture_image *img,
-      const struct texture_sink *sink);
+      struct texture_sink *sink);
 
 /* Levels down to 1x1. */
 unsigned texture_mip_count(unsigned width, unsigned height);

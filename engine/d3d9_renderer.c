@@ -41,6 +41,7 @@ struct d9_part
    UINT triangles;
    UINT instances;     /* where in the buffer, 0 to draw it once */
    UINT num_instances;
+   bool blend;
 };
 
 /* A frame's texture, one per sync index */
@@ -210,7 +211,8 @@ error:
    return NULL;
 }
 
-static IDirect3DTexture9 *d9_texture_load(const char *path)
+static IDirect3DTexture9 *d9_texture_load(const char *path,
+      bool *translucent)
 {
    struct texture_image img;
    struct texture_sink sink;
@@ -224,7 +226,8 @@ static IDirect3DTexture9 *d9_texture_load(const char *path)
    sink.mipmap          = d9.autogen && !d9.nearest;
    sink.want_compressed = true;
 
-   result = texture_load(path, &sink, &img);
+   result       = texture_load(path, &sink, &img);
+   *translucent = sink.translucent;
    if (result == TEXTURE_COMPRESSED)
    {
       IDirect3DTexture9 *tex = d9_compressed_new(img.compressed);
@@ -332,7 +335,8 @@ static bool d9_load_textures(const struct obj_scene *scene)
       char path[PATH_MAX_LENGTH];
       if (     scene->textures[i].used
             && obj_texture_path(&scene->textures[i], path, sizeof(path))
-            && !(d9.textures[i] = d9_texture_load(path))
+            && !(d9.textures[i] = d9_texture_load(path,
+                  &scene->textures[i].translucent))
             && log_cb)
          log_cb(RETRO_LOG_ERROR, "[D3D9] Failed to load texture: %s\n", path);
    }
@@ -353,12 +357,13 @@ static bool d9_load_scene(const struct obj_scene *scene, bool *loaded)
       const struct obj_part *part = &scene->parts[i];
       struct d9_part *out         = &d9.parts[i];
 
-      render_fill_material(&out->material, &part->material);
+      render_fill_material(&out->material, scene, part, loaded);
       render_pick_textures(scene, part, loaded, &maps[0], &maps[1]);
       for (j = 0; j < 2; j++)
          out->maps[j] = d9.textures[maps[j]];
       out->first     = part->first;
       out->triangles = part->count / 3;
+      out->blend     = render_part_blends(scene, part);
       if (!part->first_instance && part->num_instances == 1)
          continue;
       out->instances     = d9.instances
@@ -655,6 +660,13 @@ static void d9_set_state(enum render_mode mode)
       { D3DRS_CLIPPING,            TRUE },
       { D3DRS_CLIPPLANEENABLE,     0 },
       { D3DRS_ALPHABLENDENABLE,    FALSE },
+      { D3DRS_SRCBLEND,            D3DBLEND_SRCALPHA },
+      { D3DRS_DESTBLEND,           D3DBLEND_INVSRCALPHA },
+      { D3DRS_BLENDOP,             D3DBLENDOP_ADD },
+      { D3DRS_SEPARATEALPHABLENDENABLE, TRUE },
+      { D3DRS_SRCBLENDALPHA,       D3DBLEND_ONE },
+      { D3DRS_DESTBLENDALPHA,      D3DBLEND_INVSRCALPHA },
+      { D3DRS_BLENDOPALPHA,        D3DBLENDOP_ADD },
       { D3DRS_ALPHATESTENABLE,     FALSE },
       { D3DRS_STENCILENABLE,       FALSE },
       { D3DRS_SCISSORTESTENABLE,   FALSE },
@@ -741,6 +753,7 @@ static void d9_draw_pass(const struct render_frame *frame,
    unsigned i, j;
    struct render_draw draw;
    bool instanced = false;
+   bool blended   = false;
    D3DVIEWPORT9 viewport;
    math_matrix_4x4 clip;
    struct render_transform transform;
@@ -784,6 +797,12 @@ static void d9_draw_pass(const struct render_frame *frame,
       IDirect3DDevice9_SetPixelShaderConstantF(d9.dev, 3,
             part->material.ambient,
             sizeof(part->material) / (4 * sizeof(float)));
+      if (blended != (part->blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         IDirect3DDevice9_SetRenderState(d9.dev, D3DRS_ALPHABLENDENABLE,
+               blended);
+      }
       if (instanced != (part->instances != 0))
       {
          instanced = !instanced;
@@ -797,6 +816,8 @@ static void d9_draw_pass(const struct render_frame *frame,
    }
    if (instanced)
       d9_enable_instances(false);
+   if (blended)
+      IDirect3DDevice9_SetRenderState(d9.dev, D3DRS_ALPHABLENDENABLE, FALSE);
 }
 
 static bool d9_draw(struct d9_slot *slot, const struct render_frame *frame)

@@ -14,7 +14,7 @@ It is written in C89 and builds with no dependencies beyond the compiler and the
 
 To try it, load `assets/example-model/box.obj`, `assets/example-model/box.mtl` or `assets/blockDiamond.png`.
 
-A model's textures can be PNG, JPEG, TGA or DDS files. Faces can have any number of corners and need not be convex; those without normals get flat ones.
+A model's textures can be PNG, JPEG, TGA or DDS files. Faces can have any number of corners and need not be convex; those without normals get flat ones. Materials can have a plain color, a texture or both, and be translucent, by `d` or `Tr` or by the alpha channel of the texture.
 
 ## Graphics APIs
 

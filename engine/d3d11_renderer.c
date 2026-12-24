@@ -42,6 +42,7 @@ struct d11_part
    UINT count;
    UINT first_instance;
    UINT num_instances;
+   bool blend;
 };
 
 /* A frame's texture, one per sync index */
@@ -67,6 +68,7 @@ static struct
    ID3D11InputLayout *layout;
    ID3D11RasterizerState *raster;
    ID3D11DepthStencilState *depth_state;
+   ID3D11BlendState *blend_state;
    ID3D11SamplerState *sampler;
    ID3D11SamplerState *sampler_nearest;
    ID3D11Buffer *transform;
@@ -284,7 +286,8 @@ static ID3D11ShaderResourceView *d11_compressed_new(
    return srv;
 }
 
-static ID3D11ShaderResourceView *d11_texture_load(const char *path)
+static ID3D11ShaderResourceView *d11_texture_load(const char *path,
+      bool *translucent)
 {
    struct texture_image img;
    struct texture_sink sink;
@@ -299,7 +302,8 @@ static ID3D11ShaderResourceView *d11_texture_load(const char *path)
    sink.mipmap          = !d11.nearest;
    sink.want_compressed = true;
 
-   result = texture_load(path, &sink, &img);
+   result       = texture_load(path, &sink, &img);
+   *translucent = sink.translucent;
    if (result == TEXTURE_COMPRESSED)
    {
       ID3D11ShaderResourceView *srv = d11_compressed_new(img.compressed);
@@ -392,7 +396,8 @@ static bool d11_load_textures(const struct obj_scene *scene)
       char path[PATH_MAX_LENGTH];
       if (     scene->textures[i].used
             && obj_texture_path(&scene->textures[i], path, sizeof(path))
-            && !(d11.textures[i] = d11_texture_load(path))
+            && !(d11.textures[i] = d11_texture_load(path,
+                  &scene->textures[i].translucent))
             && log_cb)
          log_cb(RETRO_LOG_ERROR, "[D3D11] Failed to load texture: %s\n", path);
    }
@@ -413,7 +418,7 @@ static bool d11_load_scene(const struct obj_scene *scene, bool *loaded)
       const struct obj_part *part = &scene->parts[i];
       struct d11_part *out        = &d11.parts[i];
 
-      render_fill_material(&material, &part->material);
+      render_fill_material(&material, scene, part, loaded);
       if (!(out->material = d11_buffer_new(sizeof(material),
                   D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER,
                   &material)))
@@ -425,6 +430,7 @@ static bool d11_load_scene(const struct obj_scene *scene, bool *loaded)
       out->count = part->count;
       out->first_instance = part->first_instance;
       out->num_instances  = part->num_instances;
+      out->blend          = render_part_blends(scene, part);
    }
    return true;
 }
@@ -541,6 +547,7 @@ static bool d11_init_states(void)
 {
    D3D11_RASTERIZER_DESC raster;
    D3D11_DEPTH_STENCIL_DESC depth;
+   D3D11_BLEND_DESC blend;
    D3D11_SAMPLER_DESC sampler, nearest;
 
    memset(&raster, 0, sizeof(raster));
@@ -553,6 +560,17 @@ static bool d11_init_states(void)
    depth.DepthEnable    = TRUE;
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
    depth.DepthFunc      = D3D11_COMPARISON_LESS;
+
+   memset(&blend, 0, sizeof(blend));
+   blend.RenderTarget[0].BlendEnable    = TRUE;
+   blend.RenderTarget[0].SrcBlend       = D3D11_BLEND_SRC_ALPHA;
+   blend.RenderTarget[0].DestBlend      = D3D11_BLEND_INV_SRC_ALPHA;
+   blend.RenderTarget[0].BlendOp        = D3D11_BLEND_OP_ADD;
+   blend.RenderTarget[0].SrcBlendAlpha  = D3D11_BLEND_ONE;
+   blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+   blend.RenderTarget[0].BlendOpAlpha   = D3D11_BLEND_OP_ADD;
+   blend.RenderTarget[0].RenderTargetWriteMask =
+      D3D11_COLOR_WRITE_ENABLE_ALL;
 
    memset(&sampler, 0, sizeof(sampler));
    sampler.Filter         = D3D11_FILTER_ANISOTROPIC;
@@ -570,6 +588,8 @@ static bool d11_init_states(void)
                &d11.raster))
       && SUCCEEDED(ID3D11Device_CreateDepthStencilState(d11.dev, &depth,
                &d11.depth_state))
+      && SUCCEEDED(ID3D11Device_CreateBlendState(d11.dev, &blend,
+               &d11.blend_state))
       && SUCCEEDED(ID3D11Device_CreateSamplerState(d11.dev, &sampler,
                &d11.sampler))
       && SUCCEEDED(ID3D11Device_CreateSamplerState(d11.dev, &nearest,
@@ -607,6 +627,7 @@ static void d11_destroy(void)
    D3D_RELEASE(d11.layout);
    D3D_RELEASE(d11.raster);
    D3D_RELEASE(d11.depth_state);
+   D3D_RELEASE(d11.blend_state);
    D3D_RELEASE(d11.sampler);
    D3D_RELEASE(d11.sampler_nearest);
    D3D_RELEASE(d11.transform);
@@ -756,6 +777,7 @@ static void d11_draw_pass(const struct render_frame *frame,
    struct render_transform transform;
    struct render_lighting lighting;
    ID3D11ShaderResourceView *bound[2] = { NULL, NULL };
+   bool blended = false;
 
    viewport.TopLeftX = (FLOAT)pass->x;
    viewport.TopLeftY = 0.0f;
@@ -783,12 +805,20 @@ static void d11_draw_pass(const struct render_frame *frame,
          bound[1] = part->maps[1];
          ID3D11DeviceContext_PSSetShaderResources(d11.ctx, 0, 2, bound);
       }
+      if (blended != (part->blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         ID3D11DeviceContext_OMSetBlendState(d11.ctx,
+               blended ? d11.blend_state : NULL, NULL, 0xffffffff);
+      }
       ID3D11DeviceContext_PSSetConstantBuffers(d11.ctx, 2, 1,
             &part->material);
       ID3D11DeviceContext_DrawInstanced(d11.ctx,
             draw.count ? draw.count : part->count, part->num_instances,
             part->first + draw.first, part->first_instance);
    }
+   if (blended)
+      ID3D11DeviceContext_OMSetBlendState(d11.ctx, NULL, NULL, 0xffffffff);
 }
 
 static bool d11_draw(struct d11_slot *slot, const struct render_frame *frame)

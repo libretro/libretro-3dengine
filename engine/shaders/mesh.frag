@@ -21,8 +21,8 @@ layout(set = 1, binding = 1) uniform sampler2D sAmbient;
 /* struct render_material */
 layout(set = 1, binding = 2) uniform Material
 {
-   vec4 ambient;
-   vec4 diffuse;
+   vec4 ambient; /* a = 1: just this color, there is no texture */
+   vec4 diffuse; /* likewise */
    vec4 specular;
    vec4 params; /* x = specular power, y = alpha mod */
 } m;
@@ -51,8 +51,10 @@ void main()
 
    vec3 lightDir = (MODE == 2) ? normalize(vPos.xyz - u.lightPos.xyz) : u.lightPos.xyz;
 
-   vec3 colorDiffuse = mix(m.diffuse.rgb, colorDiffuseFull.rgb, vec3(colorDiffuseFull.a));
-   vec3 colorAmbient = mix(m.ambient.rgb, colorAmbientFull.rgb, vec3(colorAmbientFull.a));
+   vec3 colorDiffuse = mix(m.diffuse.rgb, colorDiffuseFull.rgb,
+         vec3(colorDiffuseFull.a * (1.0 - m.diffuse.a)));
+   vec3 colorAmbient = mix(m.ambient.rgb, colorAmbientFull.rgb,
+         vec3(colorAmbientFull.a * (1.0 - m.ambient.a)));
 
    vec3 normal       = normalize(vNormal.xyz);
    float directivity = dot(lightDir, -normal);

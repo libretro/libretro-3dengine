@@ -62,6 +62,7 @@ struct vkr_part
    uint32_t count;
    uint32_t first_instance;
    uint32_t num_instances;
+   bool blend;
 };
 
 /* One per sync index of the frontend. The image is only touched again
@@ -95,7 +96,7 @@ static struct
    VkDescriptorSetLayout frame_layout;
    VkDescriptorSetLayout part_layout;
    VkPipelineLayout pipe_layout;
-   VkPipeline pipelines[RENDER_MODE_COUNT];
+   VkPipeline pipelines[RENDER_MODE_COUNT * 2]; /* then blended ones */
    VkSampler sampler;
    VkSampler sampler_nearest;
 
@@ -599,11 +600,11 @@ static bool vkr_init_pipelines(void)
    VkPipelineRasterizationStateCreateInfo raster;
    VkPipelineMultisampleStateCreateInfo multisample;
    VkPipelineDepthStencilStateCreateInfo depth;
-   VkPipelineColorBlendAttachmentState blend_attachment;
-   VkPipelineColorBlendStateCreateInfo blend;
+   VkPipelineColorBlendAttachmentState blend_attachments[2];
+   VkPipelineColorBlendStateCreateInfo blend[2];
    VkDynamicState dynamics[2];
    VkPipelineDynamicStateCreateInfo dynamic;
-   VkGraphicsPipelineCreateInfo info[RENDER_MODE_COUNT];
+   VkGraphicsPipelineCreateInfo info[RENDER_MODE_COUNT * 2];
    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
 
    vert = vkr_shader_new(mesh_vert_spirv, sizeof(mesh_vert_spirv));
@@ -667,15 +668,27 @@ static bool vkr_init_pipelines(void)
    depth.depthWriteEnable = VK_TRUE;
    depth.depthCompareOp   = VK_COMPARE_OP_LESS;
 
-   memset(&blend_attachment, 0, sizeof(blend_attachment));
-   blend_attachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
-      | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-   memset(&blend, 0, sizeof(blend));
-   blend.sType           =
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-   blend.attachmentCount = 1;
-   blend.pAttachments    = &blend_attachment;
+   memset(blend_attachments, 0, sizeof(blend_attachments));
+   memset(blend, 0, sizeof(blend));
+   for (i = 0; i < 2; i++)
+   {
+      blend_attachments[i].colorWriteMask =
+           VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+         | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+      blend[i].sType           =
+         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+      blend[i].attachmentCount = 1;
+      blend[i].pAttachments    = &blend_attachments[i];
+   }
+   blend_attachments[1].blendEnable         = VK_TRUE;
+   blend_attachments[1].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+   blend_attachments[1].dstColorBlendFactor =
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   blend_attachments[1].colorBlendOp        = VK_BLEND_OP_ADD;
+   blend_attachments[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+   blend_attachments[1].dstAlphaBlendFactor =
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   blend_attachments[1].alphaBlendOp        = VK_BLEND_OP_ADD;
 
    dynamics[0] = VK_DYNAMIC_STATE_VIEWPORT;
    dynamics[1] = VK_DYNAMIC_STATE_SCISSOR;
@@ -717,15 +730,18 @@ static bool vkr_init_pipelines(void)
       info[i].pRasterizationState = &raster;
       info[i].pMultisampleState   = &multisample;
       info[i].pDepthStencilState  = &depth;
-      info[i].pColorBlendState    = &blend;
+      info[i].pColorBlendState    = &blend[0];
       info[i].pDynamicState       = &dynamic;
       info[i].layout              = vkr.pipe_layout;
       info[i].renderPass          = vkr.render_pass;
+
+      info[RENDER_MODE_COUNT + i]                  = info[i];
+      info[RENDER_MODE_COUNT + i].pColorBlendState = &blend[1];
    }
 
    if (vert && frag)
       res = vkCreateGraphicsPipelines(vkr.dev, VK_NULL_HANDLE,
-            RENDER_MODE_COUNT, info, NULL, vkr.pipelines);
+            RENDER_MODE_COUNT * 2, info, NULL, vkr.pipelines);
    if (vert)
       vkDestroyShaderModule(vkr.dev, vert, NULL);
    if (frag)
@@ -1091,7 +1107,10 @@ static void vkr_load_textures(const struct obj_scene *scene, bool *loaded)
          continue;
       sink.userdata = &vkr.textures[i];
       if (texture_load(path, &sink, &img) == TEXTURE_PIXELS)
-         loaded[i] = true;
+      {
+         loaded[i]                      = true;
+         scene->textures[i].translucent = sink.translucent;
+      }
       else
       {
          vkr_buffer_free(&vkr.textures[i].staging);
@@ -1334,6 +1353,7 @@ static bool vkr_create_parts(const struct obj_scene *scene,
       out->count = scene->parts[i].count;
       out->first_instance = scene->parts[i].first_instance;
       out->num_instances  = scene->parts[i].num_instances;
+      out->blend          = render_part_blends(scene, &scene->parts[i]);
 
       memset(&alloc, 0, sizeof(alloc));
       alloc.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1343,7 +1363,7 @@ static bool vkr_create_parts(const struct obj_scene *scene,
       if (vkAllocateDescriptorSets(vkr.dev, &alloc, &out->set) != VK_SUCCESS)
          return false;
 
-      render_fill_material(&material, &scene->parts[i].material);
+      render_fill_material(&material, scene, &scene->parts[i], loaded);
       memcpy(vkr.materials.map + i * stride, &material, sizeof(material));
       render_pick_textures(scene, &scene->parts[i], loaded,
             &maps[0], &maps[1]);
@@ -1602,7 +1622,7 @@ static void vkr_destroy(void)
    if (vkr.frame_pool)
       vkDestroyDescriptorPool(vkr.dev, vkr.frame_pool, NULL);
    vkr_buffer_free(&vkr.lighting);
-   for (i = 0; i < RENDER_MODE_COUNT; i++)
+   for (i = 0; i < RENDER_MODE_COUNT * 2; i++)
       if (vkr.pipelines[i])
          vkDestroyPipeline(vkr.dev, vkr.pipelines[i], NULL);
    if (vkr.sampler)
@@ -1682,6 +1702,7 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    struct render_lighting lighting;
    const struct render_pass *pass = &frame->passes[index];
    struct render_draw draw;
+   bool blended = false;
 
    viewport.x             = (float)pass->x;
    viewport.y             = 0.0f;
@@ -1711,12 +1732,23 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    for (i = 0; render_get_draw(pass, i, vkr.num_parts, &draw); i++)
    {
       const struct vkr_part *part = &vkr.parts[draw.part];
+      if (blended != (part->blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+               vkr.pipelines[frame->mode
+                  + (blended ? RENDER_MODE_COUNT : 0)]);
+      }
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
             vkr.pipe_layout, 1, 1, &part->set, 0, NULL);
       vkCmdDraw(cmd, draw.count ? draw.count : part->count,
             part->num_instances, part->first + draw.first,
             part->first_instance);
    }
+   /* The next pass begins with it. */
+   if (blended)
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            vkr.pipelines[frame->mode]);
 }
 
 static bool vkr_render(const struct render_frame *frame,

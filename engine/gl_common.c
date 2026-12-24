@@ -348,7 +348,7 @@ static GLenum gl_compressed_format(enum texture_gpu_format format)
 }
 #endif
 
-GLuint gl_texture_load(const char *path, bool mipmap)
+GLuint gl_texture_load(const char *path, bool mipmap, bool *translucent)
 {
    GLuint name;
    struct gl_texture_upload tex;
@@ -401,6 +401,7 @@ GLuint gl_texture_load(const char *path, bool mipmap)
          glGenerateMipmap(GL_TEXTURE_2D);
    }
 
+   *translucent = sink.translucent;
    if (!loaded)
    {
       if (log_cb)

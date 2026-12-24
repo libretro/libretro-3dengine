@@ -38,6 +38,7 @@ struct obj_texture
    size_t name_len;
    const char *suffix;  /* what the file leaves out of the name */
    bool used;           /* by a part */
+   bool translucent;    /* set by who loads it, if not all of it is opaque */
 };
 
 struct obj_material
@@ -46,6 +47,8 @@ struct obj_material
    vec3_t diffuse;
    vec3_t specular;
    float specular_power;
+   bool has_ambient;    /* the file has these two colors */
+   bool has_diffuse;
    float alpha_mod;
    int diffuse_map;     /* into obj_scene.textures, -1 for none */
    int ambient_map;

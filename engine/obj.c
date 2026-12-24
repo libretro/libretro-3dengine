@@ -286,7 +286,8 @@ static int obj_add_texture(struct obj_scene *scene, const char *dir,
    tex->name     = name->ptr;
    tex->name_len = name->len;
    tex->suffix   = suffix;
-   tex->used     = false;
+   tex->used        = false;
+   tex->translucent = false;
    return (int)scene->num_textures++;
 }
 
@@ -325,9 +326,15 @@ static void obj_parse_mtl(struct obj_scene *scene, struct obj_file *file)
       else if (!mat)
          continue;
       else if (obj_slice_is(&key, "Ka"))
+      {
          obj_floats(line, mat->ambient, 3);
+         mat->has_ambient = true;
+      }
       else if (obj_slice_is(&key, "Kd"))
+      {
          obj_floats(line, mat->diffuse, 3);
+         mat->has_diffuse = true;
+      }
       else if (obj_slice_is(&key, "Ks"))
          obj_floats(line, mat->specular, 3);
       else if (obj_slice_is(&key, "Ns"))

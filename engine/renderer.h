@@ -143,8 +143,8 @@ struct render_lighting
 /* The fragment shader's, one per part and never changing */
 struct render_material
 {
-   float ambient[4];
-   float diffuse[4];
+   float ambient[4];      /* the last is 1 for this color alone, with no */
+   float diffuse[4];      /* texture over it */
    float specular[4];
    float params[4];       /* x: specular power, y: alpha */
 };
@@ -161,7 +161,14 @@ void render_fill_transform(struct render_transform *out,
 void render_fill_lighting(struct render_lighting *out,
       const struct render_frame *frame, const struct render_pass *pass);
 void render_fill_material(struct render_material *out,
-      const struct obj_material *material);
+      const struct obj_scene *scene, const struct obj_part *part,
+      const bool *loaded);
+
+/* Whether what is behind a part can be seen through it. Such parts are
+ * blended, except in RENDER_MODE_IMAGE. To the scene's textures loading
+ * them has to add obj_texture.translucent before. */
+bool render_part_blends(const struct obj_scene *scene,
+      const struct obj_part *part);
 
 /* A pass's draw number index of a scene with num_parts parts. False past
  * the last one. */
@@ -176,6 +183,10 @@ struct render_frustum
 
 void render_fill_frustum(struct render_frustum *out,
       const struct render_frame *frame, const struct render_pass *pass);
+
+/* How far in front of the eye. Not in any unit: to compare. */
+float render_point_depth(const struct render_frustum *frustum,
+      const vec3_t point);
 
 /* Whether a box is out of sight. It can miss one that is, never the other
  * way around. */

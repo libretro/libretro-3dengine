@@ -64,7 +64,8 @@ GLuint gl_program_new(const char *const *vertex, GLsizei num_vertex,
       const char *const *attribs, unsigned num_attribs);
 
 /* A texture from a file, mipmapped or else unfiltered. 0 on failure. */
-GLuint gl_texture_load(const char *path, bool mipmap);
+GLuint gl_texture_load(const char *path, bool mipmap,
+      bool *translucent);
 GLuint gl_texture_white(void);
 
 #endif

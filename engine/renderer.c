@@ -49,9 +49,15 @@ void render_fill_lighting(struct render_lighting *out,
    render_vec4(out->eye,     pass->eye_pos);
 }
 
+/* The color is all there is without a texture, if the file has one. What
+ * it does not color is white. */
 void render_fill_material(struct render_material *out,
-      const struct obj_material *material)
+      const struct obj_scene *scene, const struct obj_part *part,
+      const bool *loaded)
 {
+   unsigned diffuse, ambient;
+   const struct obj_material *material = &part->material;
+
    render_vec4(out->ambient,  material->ambient);
    render_vec4(out->diffuse,  material->diffuse);
    render_vec4(out->specular, material->specular);
@@ -59,6 +65,28 @@ void render_fill_material(struct render_material *out,
    out->params[1] = material->alpha_mod;
    out->params[2] = 0.0f;
    out->params[3] = 0.0f;
+
+   render_pick_textures(scene, part, loaded, &diffuse, &ambient);
+   if (diffuse == scene->num_textures && material->has_diffuse)
+      out->diffuse[3] = 1.0f;
+   if (ambient == scene->num_textures)
+   {
+      if (material->has_ambient)
+         out->ambient[3] = 1.0f;
+      else if (material->has_diffuse)
+      {
+         render_vec4(out->ambient, material->diffuse);
+         out->ambient[3] = 1.0f;
+      }
+   }
+}
+
+bool render_part_blends(const struct obj_scene *scene,
+      const struct obj_part *part)
+{
+   int map = part->material.diffuse_map;
+   return part->material.alpha_mod < 1.0f
+      || (map >= 0 && scene->textures[map].translucent);
 }
 
 bool render_get_draw(const struct render_pass *pass, unsigned index,
@@ -94,6 +122,16 @@ void render_fill_frustum(struct render_frustum *out,
          out->planes[plane][i] = MAT_ELEM_4X4(clip, 3, i)
             + side * MAT_ELEM_4X4(clip, plane / 2, i);
    }
+}
+
+/* The sum of two opposite planes is twice the clip space's w. */
+float render_point_depth(const struct render_frustum *frustum,
+      const vec3_t point)
+{
+   const float *a = frustum->planes[0];
+   const float *b = frustum->planes[1];
+   return (a[0] + b[0]) * point[0] + (a[1] + b[1]) * point[1]
+        + (a[2] + b[2]) * point[2] + a[3] + b[3];
 }
 
 /* It is when all of it is on the wrong side of one of the planes. */

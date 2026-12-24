@@ -76,8 +76,8 @@ static const char *const gl_mesh_fragment[] = {
    "uniform vec3 uLightPos;\n",
    "uniform vec3 uLightAmbient;\n",
    "uniform vec3 uEyePos;\n",
-   "uniform vec3 uMTLAmbient;\n",
-   "uniform vec3 uMTLDiffuse;\n",
+   "uniform vec4 uMTLAmbient;\n",
+   "uniform vec4 uMTLDiffuse;\n",
    "uniform vec3 uMTLSpecular;\n",
    "uniform vec2 uMTLParams;\n",
    "void main() {\n",
@@ -85,7 +85,7 @@ static const char *const gl_mesh_fragment[] = {
    "#if MODE == 3\n",
    "  vec3 toLight = uLightPos - vPos.xyz;\n",
    "  float lit = 100.0 * inversesqrt(dot(toLight, toLight)) * smoothstep(0.0, 1.0, dot(normalize(toLight), vNormal.xyz));\n",
-   "  gl_FragColor = vec4(colorDiffuseFull.rgb * mix(uLightAmbient + lit, vec3(1.0), uMTLAmbient), uMTLParams.y);\n",
+   "  gl_FragColor = vec4(colorDiffuseFull.rgb * mix(uLightAmbient + lit, vec3(1.0), uMTLAmbient.rgb), uMTLParams.y);\n",
    "#else\n",
    "  vec4 colorAmbientFull = texture2D(sAmbient, vTex);\n",
    "#if MODE == 1\n",
@@ -99,8 +99,8 @@ static const char *const gl_mesh_fragment[] = {
    "  vec3 lightDir = uLightPos;\n",
    "  vec3 modelToFace = normalize(-vPos.xyz);\n",
    "#endif\n",
-   "  vec3 colorDiffuse = mix(uMTLDiffuse, colorDiffuseFull.rgb, vec3(colorDiffuseFull.a));\n",
-   "  vec3 colorAmbient = mix(uMTLAmbient, colorAmbientFull.rgb, vec3(colorAmbientFull.a));\n",
+   "  vec3 colorDiffuse = mix(uMTLDiffuse.rgb, colorDiffuseFull.rgb, vec3(colorDiffuseFull.a * (1.0 - uMTLDiffuse.a)));\n",
+   "  vec3 colorAmbient = mix(uMTLAmbient.rgb, colorAmbientFull.rgb, vec3(colorAmbientFull.a * (1.0 - uMTLAmbient.a)));\n",
    "  vec3 normal = normalize(vNormal.xyz);\n",
    "  float directivity = dot(lightDir, -normal);\n",
    "  vec3 diffuse = colorDiffuse * clamp(directivity, 0.0, 1.0);\n",
@@ -146,6 +146,7 @@ struct gl_mesh_part
    GLsizei count;
    size_t instances;     /* where in the buffer, 0 to draw it once */
    GLsizei num_instances;
+   bool blend;
 };
 
 static struct
@@ -321,7 +322,8 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
       char path[PATH_MAX_LENGTH];
       if (     !keep && scene->textures[i].used
             && obj_texture_path(&scene->textures[i], path, sizeof(path)))
-         gl_mesh.textures[i] = gl_texture_load(path, !scene->nearest);
+         gl_mesh.textures[i] = gl_texture_load(path, !scene->nearest,
+               &scene->textures[i].translucent);
       loaded[i] = gl_mesh.textures[i] != 0;
    }
 
@@ -331,7 +333,7 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
       const struct obj_part *part = &scene->parts[i];
       struct gl_mesh_part *out    = &gl_mesh.parts[i];
 
-      render_fill_material(&out->material, &part->material);
+      render_fill_material(&out->material, scene, part, loaded);
       render_pick_textures(scene, part, loaded, &diffuse, &ambient);
       out->diffuse = diffuse < scene->num_textures
          ? gl_mesh.textures[diffuse] : gl_mesh.white;
@@ -343,6 +345,7 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
          out->instances  = gl_mesh.instances
             + part->first_instance * sizeof(vec3_t);
       out->num_instances = part->num_instances;
+      out->blend         = render_part_blends(scene, part);
    }
 
    free(loaded);
@@ -364,13 +367,15 @@ static void gl_enable_instances(bool enable)
 }
 
 static void gl_mesh_draw(const struct gl_mesh_program *p,
-      const struct render_pass *pass, bool camera)
+      const struct render_frame *frame, const struct render_pass *pass)
 {
    unsigned i;
    struct render_draw draw;
    GLuint diffuse = 0;
    GLuint ambient = 0;
    bool instanced = false;
+   bool blended   = false;
+   bool camera    = frame->camera;
 
    if (camera)
       glBindTexture(camera_texture_target, camera_texture);
@@ -393,14 +398,22 @@ static void gl_mesh_draw(const struct gl_mesh_program *p,
          diffuse = part->diffuse;
          glBindTexture(GL_TEXTURE_2D, diffuse);
       }
-      glUniform3fv(p->uniforms[GL_MESH_MTL_AMBIENT], 1,
+      glUniform4fv(p->uniforms[GL_MESH_MTL_AMBIENT], 1,
             part->material.ambient);
-      glUniform3fv(p->uniforms[GL_MESH_MTL_DIFFUSE], 1,
+      glUniform4fv(p->uniforms[GL_MESH_MTL_DIFFUSE], 1,
             part->material.diffuse);
       glUniform3fv(p->uniforms[GL_MESH_MTL_SPECULAR], 1,
             part->material.specular);
       glUniform2fv(p->uniforms[GL_MESH_MTL_PARAMS], 1,
             part->material.params);
+      if (blended != (part->blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         if (blended)
+            glEnable(GL_BLEND);
+         else
+            glDisable(GL_BLEND);
+      }
       if (instanced != (part->instances != 0))
       {
          instanced = !instanced;
@@ -418,6 +431,8 @@ static void gl_mesh_draw(const struct gl_mesh_program *p,
    }
    if (instanced)
       gl_enable_instances(false);
+   if (blended)
+      glDisable(GL_BLEND);
 
    if (camera)
       glBindTexture(camera_texture_target, 0);
@@ -449,7 +464,8 @@ static bool gl_mesh_render(const struct render_frame *frame,
    glEnable(GL_DEPTH_TEST);
    glFrontFace(GL_CCW);
    glEnable(GL_CULL_FACE);
-   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glDisable(GL_BLEND);
 
    glUseProgram(p->prog);
    glBindBuffer(GL_ARRAY_BUFFER, gl_mesh.vbo);
@@ -488,7 +504,7 @@ static bool gl_mesh_render(const struct render_frame *frame,
       glUniformMatrix4fv(p->uniforms[GL_MESH_MVP], 1, GL_FALSE,
             transform.mvp.data);
       glUniform3fv(p->uniforms[GL_MESH_EYE_POS], 1, pass->eye_pos);
-      gl_mesh_draw(p, pass, frame->camera);
+      gl_mesh_draw(p, frame, pass);
    }
    if (frame->num_passes > 1)
       glDisable(GL_SCISSOR_TEST);
@@ -501,7 +517,6 @@ static bool gl_mesh_render(const struct render_frame *frame,
    glBindTexture(GL_TEXTURE_2D, 0);
    glActiveTexture(GL_TEXTURE0);
    glBindTexture(GL_TEXTURE_2D, 0);
-   glDisable(GL_BLEND);
    glDisable(GL_DEPTH_TEST);
    glDisable(GL_CULL_FACE);
 

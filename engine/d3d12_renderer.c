@@ -107,6 +107,7 @@ struct d12_part
    UINT count;
    UINT first_instance;
    UINT num_instances;
+   bool blend;
 };
 
 /* A frame's texture and what draws it, one per sync index */
@@ -134,7 +135,7 @@ static struct
    ID3D12RootSignature *mesh_rootsig;
    ID3D12RootSignature *mesh_nearest_rootsig;
    ID3D12RootSignature *mipmap_rootsig;
-   ID3D12PipelineState *mesh_pipelines[RENDER_MODE_COUNT];
+   ID3D12PipelineState *mesh_pipelines[RENDER_MODE_COUNT][2]; /* 1: blended */
    ID3D12PipelineState *mipmap_pipeline;
 
    /* struct render_lighting of every pass of every slot */
@@ -445,7 +446,8 @@ static bool d12_texture_compressed(struct d12_texture *tex)
    return true;
 }
 
-static bool d12_texture_load(struct d12_texture *tex, const char *path)
+static bool d12_texture_load(struct d12_texture *tex, const char *path,
+      bool *translucent)
 {
    struct texture_sink sink;
    enum texture_result result;
@@ -465,6 +467,7 @@ static bool d12_texture_load(struct d12_texture *tex, const char *path)
       else if (!texture_decompress(&tex->img, &sink))
          result = TEXTURE_FAILED;
    }
+   *translucent = sink.translucent;
    if (result == TEXTURE_FAILED)
       D3D_RELEASE(tex->upload);
    return tex->upload != NULL;
@@ -691,7 +694,7 @@ static bool d12_create_parts(const struct obj_scene *scene,
       const struct obj_part *part = &scene->parts[i];
       struct d12_part *out        = &d12.parts[i];
 
-      render_fill_material(&material, &part->material);
+      render_fill_material(&material, scene, part, loaded);
       memcpy((uint8_t*)map + i * D12_MATERIAL_STRIDE, &material,
             sizeof(material));
       render_pick_textures(scene, part, loaded, &maps[0], &maps[1]);
@@ -702,6 +705,7 @@ static bool d12_create_parts(const struct obj_scene *scene,
       out->count    = part->count;
       out->first_instance = part->first_instance;
       out->num_instances  = part->num_instances;
+      out->blend          = render_part_blends(scene, part);
    }
    return true;
 }
@@ -765,7 +769,9 @@ static bool d12_load_textures(const struct obj_scene *scene)
       if (     !scene->textures[i].used
             || !obj_texture_path(&scene->textures[i], path, sizeof(path)))
          continue;
-      if (!d12_texture_load(&d12.textures[i], path) && log_cb)
+      if (     !d12_texture_load(&d12.textures[i], path,
+                  &scene->textures[i].translucent)
+            && log_cb)
          log_cb(RETRO_LOG_ERROR, "[D3D12] Failed to load texture: %s\n", path);
    }
    if (!(white = d12_texture_begin(&d12.textures[scene->num_textures], 1, 1,
@@ -895,11 +901,8 @@ static bool d12_init_pipelines(void)
    memset(&mesh, 0, sizeof(mesh));
    mesh.VS.pShaderBytecode                    = mesh_vert_dxil;
    mesh.VS.BytecodeLength                     = sizeof(mesh_vert_dxil);
-   mesh.BlendState.RenderTarget[0].SrcBlend       = D3D12_BLEND_ONE;
-   mesh.BlendState.RenderTarget[0].DestBlend      = D3D12_BLEND_ZERO;
    mesh.BlendState.RenderTarget[0].BlendOp        = D3D12_BLEND_OP_ADD;
    mesh.BlendState.RenderTarget[0].SrcBlendAlpha  = D3D12_BLEND_ONE;
-   mesh.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
    mesh.BlendState.RenderTarget[0].BlendOpAlpha   = D3D12_BLEND_OP_ADD;
    mesh.BlendState.RenderTarget[0].LogicOp        = D3D12_LOGIC_OP_NOOP;
    mesh.BlendState.RenderTarget[0].RenderTargetWriteMask =
@@ -920,12 +923,24 @@ static bool d12_init_pipelines(void)
    mesh.RTVFormats[0]                         = D12_COLOR_FORMAT;
    mesh.DSVFormat                             = D12_DEPTH_FORMAT;
    mesh.SampleDesc.Count                      = 1;
-   for (i = 0; i < RENDER_MODE_COUNT; i++)
+   for (i = 0; i < RENDER_MODE_COUNT * 2; i++)
    {
-      mesh.PS             = frag[i];
-      mesh.pRootSignature = d12_rootsig((enum render_mode)i);
+      D3D12_RENDER_TARGET_BLEND_DESC *blend =
+         &mesh.BlendState.RenderTarget[0];
+      unsigned mode         = i / 2;
+      bool blended          = (i & 1) != 0;
+
+      mesh.PS               = frag[mode];
+      mesh.pRootSignature   = d12_rootsig((enum render_mode)mode);
+      blend->BlendEnable    = blended;
+      blend->SrcBlend       = blended
+         ? D3D12_BLEND_SRC_ALPHA : D3D12_BLEND_ONE;
+      blend->DestBlend      = blended
+         ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
+      blend->DestBlendAlpha = blended
+         ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ZERO;
       if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d12.dev, &mesh,
-                  &d12_iid_pipeline_state, (void**)&d12.mesh_pipelines[i])))
+                  &d12_iid_pipeline_state, (void**)&d12.mesh_pipelines[mode][blended])))
          return false;
    }
 
@@ -987,7 +1002,10 @@ static void d12_destroy(void)
       D3D_RELEASE(d12.slots[i].allocator);
    }
    for (i = 0; i < RENDER_MODE_COUNT; i++)
-      D3D_RELEASE(d12.mesh_pipelines[i]);
+   {
+      D3D_RELEASE(d12.mesh_pipelines[i][0]);
+      D3D_RELEASE(d12.mesh_pipelines[i][1]);
+   }
    D3D_RELEASE(d12.mipmap_pipeline);
    D3D_RELEASE(d12.mesh_rootsig);
    D3D_RELEASE(d12.mesh_nearest_rootsig);
@@ -1100,6 +1118,7 @@ static void d12_draw_pass(const struct render_frame *frame,
 {
    unsigned i;
    struct render_draw draw;
+   bool blended = false;
    D3D12_VIEWPORT viewport;
    D3D12_RECT scissor;
    math_matrix_4x4 clip;
@@ -1148,12 +1167,22 @@ static void d12_draw_pass(const struct render_frame *frame,
          ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(d12.cmd,
                D12_ROOT_AMBIENT, part->maps[1]);
       }
+      if (blended != (part->blend && frame->mode != RENDER_MODE_IMAGE))
+      {
+         blended = !blended;
+         ID3D12GraphicsCommandList_SetPipelineState(d12.cmd,
+               d12.mesh_pipelines[frame->mode][blended]);
+      }
       ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d12.cmd,
             D12_ROOT_MATERIAL, part->material);
       ID3D12GraphicsCommandList_DrawInstanced(d12.cmd,
             draw.count ? draw.count : part->count, part->num_instances,
             part->first + draw.first, part->first_instance);
    }
+   /* The next pass begins with it. */
+   if (blended)
+      ID3D12GraphicsCommandList_SetPipelineState(d12.cmd,
+            d12.mesh_pipelines[frame->mode][0]);
 }
 
 static bool d12_draw(struct d12_slot *slot, unsigned index,
@@ -1184,7 +1213,7 @@ static bool d12_draw(struct d12_slot *slot, unsigned index,
    ID3D12GraphicsCommandList_SetGraphicsRootSignature(d12.cmd,
          d12_rootsig(frame->mode));
    ID3D12GraphicsCommandList_SetPipelineState(d12.cmd,
-         d12.mesh_pipelines[frame->mode]);
+         d12.mesh_pipelines[frame->mode][0]);
    ID3D12GraphicsCommandList_IASetPrimitiveTopology(d12.cmd,
          D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    views[0].BufferLocation = ID3D12Resource_GetGPUVirtualAddress(d12.vertices);
