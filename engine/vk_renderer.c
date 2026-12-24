@@ -940,6 +940,15 @@ static bool vkr_init_lighting(void)
    return true;
 }
 
+/* The device vkr_create_device() made, and how anisotropic its samplers
+ * may be. VK_NULL_HANDLE if the frontend made one by itself: then nothing
+ * is known to be enabled. */
+static struct
+{
+   VkDevice dev;
+   float max_anisotropy;
+} vkr_made;
+
 static bool vkr_init_samplers(void)
 {
    VkSamplerCreateInfo info;
@@ -952,8 +961,15 @@ static bool vkr_init_samplers(void)
    info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    info.maxLod       = VK_LOD_CLAMP_NONE;
+   if (vkr_made.dev == vkr.dev && vkr_made.max_anisotropy > 1.0f)
+   {
+      info.anisotropyEnable = VK_TRUE;
+      info.maxAnisotropy    = vkr_made.max_anisotropy < 16.0f
+         ? vkr_made.max_anisotropy : 16.0f;
+   }
    if (vkCreateSampler(vkr.dev, &info, NULL, &vkr.sampler) != VK_SUCCESS)
       return false;
+   info.anisotropyEnable = VK_FALSE;
    info.magFilter    = VK_FILTER_NEAREST;
    info.minFilter    = VK_FILTER_NEAREST;
    info.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -1401,8 +1417,120 @@ static const VkApplicationInfo *vkr_application_info(void)
    return &info;
 }
 
-/* Only application info: instance and device are left to the frontend on
- * purpose, an OpenXR one has to create them through the runtime. */
+static void vkr_destroy_device(void)
+{
+   vkr_made.dev = VK_NULL_HANDLE;
+}
+
+/* A queue family that draws, computes and presents, or VKR_UNDEF32 */
+static uint32_t vkr_pick_family(VkInstance instance, VkPhysicalDevice gpu,
+      VkSurfaceKHR surface, PFN_vkGetInstanceProcAddr get_proc)
+{
+   uint32_t i;
+   VkQueueFamilyProperties props[32];
+   uint32_t count           = ARRAY_SIZE(props);
+   const VkQueueFlags flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+   PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families =
+      (PFN_vkGetPhysicalDeviceQueueFamilyProperties)get_proc(instance,
+            "vkGetPhysicalDeviceQueueFamilyProperties");
+   PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_support =
+      (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)get_proc(instance,
+            "vkGetPhysicalDeviceSurfaceSupportKHR");
+
+   if (!get_families || (surface && !get_support))
+      return VKR_UNDEF32;
+   get_families(gpu, &count, props);
+
+   for (i = 0; i < count; i++)
+   {
+      VkBool32 presents = VK_TRUE;
+      if ((props[i].queueFlags & flags) != flags)
+         continue;
+      if (     surface
+            && get_support(gpu, i, surface, &presents) != VK_SUCCESS)
+         continue;
+      if (presents)
+         return i;
+   }
+   return VKR_UNDEF32;
+}
+
+/* The device the frontend would make, with anisotropic filtering. Its
+ * wrapper adds what it needs itself, an OpenXR runtime's part included. */
+static bool vkr_create_device(struct retro_vulkan_context *context,
+      VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surface,
+      PFN_vkGetInstanceProcAddr get_proc,
+      retro_vulkan_create_device_wrapper_t create_device, void *opaque)
+{
+   static const float priority = 1.0f;
+   VkPhysicalDeviceFeatures has, wants;
+   VkPhysicalDeviceProperties props;
+   VkDeviceQueueCreateInfo queue;
+   VkDeviceCreateInfo info;
+   PFN_vkGetPhysicalDeviceFeatures get_features;
+   PFN_vkGetPhysicalDeviceProperties get_props;
+   PFN_vkGetDeviceProcAddr get_device_proc;
+   PFN_vkGetDeviceQueue get_queue;
+   uint32_t family;
+
+   vkr_made.dev = VK_NULL_HANDLE;
+   /* It has none in mind: it can pick one better than we can. */
+   if (!gpu)
+      return false;
+
+   get_features    = (PFN_vkGetPhysicalDeviceFeatures)
+      get_proc(instance, "vkGetPhysicalDeviceFeatures");
+   get_props       = (PFN_vkGetPhysicalDeviceProperties)
+      get_proc(instance, "vkGetPhysicalDeviceProperties");
+   get_device_proc = (PFN_vkGetDeviceProcAddr)
+      get_proc(instance, "vkGetDeviceProcAddr");
+   family          = vkr_pick_family(instance, gpu, surface, get_proc);
+   if (     !get_features || !get_props || !get_device_proc
+         || family == VKR_UNDEF32)
+      return false;
+
+   get_features(gpu, &has);
+   get_props(gpu, &props);
+   memset(&wants, 0, sizeof(wants));
+   wants.samplerAnisotropy = has.samplerAnisotropy;
+
+   memset(&queue, 0, sizeof(queue));
+   queue.sType                = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+   queue.queueFamilyIndex     = family;
+   queue.queueCount           = 1;
+   queue.pQueuePriorities     = &priority;
+   memset(&info, 0, sizeof(info));
+   info.sType                 = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+   info.queueCreateInfoCount  = 1;
+   info.pQueueCreateInfos     = &queue;
+   info.pEnabledFeatures      = &wants;
+
+   if (!(context->device = create_device(gpu, opaque, &info)))
+      return false;
+   if (!(get_queue = (PFN_vkGetDeviceQueue)
+            get_device_proc(context->device, "vkGetDeviceQueue")))
+   {
+      PFN_vkDestroyDevice destroy = (PFN_vkDestroyDevice)
+         get_device_proc(context->device, "vkDestroyDevice");
+      if (destroy)
+         destroy(context->device, NULL);
+      return false;
+   }
+   get_queue(context->device, family, 0, &context->queue);
+
+   context->gpu                             = gpu;
+   context->queue_family_index              = family;
+   context->presentation_queue              = context->queue;
+   context->presentation_queue_family_index = family;
+
+   vkr_made.dev            = context->device;
+   vkr_made.max_anisotropy = has.samplerAnisotropy
+      ? props.limits.maxSamplerAnisotropy : 1.0f;
+   return true;
+}
+
+/* The instance is left to the frontend on purpose, an OpenXR one has to
+ * create it through the runtime. */
 static bool vkr_negotiate(retro_environment_t environ_cb)
 {
    static struct retro_hw_render_context_negotiation_interface_vulkan nego;
@@ -1425,6 +1553,13 @@ static bool vkr_negotiate(retro_environment_t environ_cb)
       RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN;
    nego.interface_version    = version;
    nego.get_application_info = vkr_application_info;
+   vkr_made.dev              = VK_NULL_HANDLE;
+   /* Version 1 has no wrapper to make a device with. */
+   if (version >= 2)
+   {
+      nego.create_device2    = vkr_create_device;
+      nego.destroy_device    = vkr_destroy_device;
+   }
    return environ_cb(
          RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, &nego);
 }

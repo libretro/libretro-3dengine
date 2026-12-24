@@ -121,7 +121,7 @@
  * worth 1.4x-1.8x on the scalar path depending on stride, which is what
  * platforms without SSE2 or NEON run.
  *
- * Identity used, as in the vector kernels:
+ * Distances used by the scalar predictor:
  *   pa = |b - c|, pb = |a - c|, pc = |(b - c) + (a - c)|
  * Selection order is a, then b, then c, matching the spec. */
 static INLINE int rpng_paeth(int a, int b, int c)
@@ -783,46 +783,33 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
       decoded[i] += (uint8_t)((decoded[i - bpp] + prev[i]) >> 1);
 }
 
-/* Branch-free Paeth predictor for 16-bit lanes, following the identity
- *   pa = |b - c|
- *   pb = |a - c|
- *   pc = |(b - c) + (a - c)| = |a + b - 2c|
- * PNG selection rule (in priority order): a if pa <= pb && pa <= pc,
- * else b if pb <= pc, else c. */
-/* One Paeth pixel, selecting among speculative sums.  The three
- * candidate outputs (r + a) & FF, (r + b) & FF and (r + c) & FF are
- * formed up front: sb and sc do not involve a, so they leave the
- * loop-carried chain entirely, and the final add moves off the
- * chain as well.  The "don't pick a" test compares pa against
- * min(pb, pc), one comparison instead of two plus an or.  The chain a
- * -> ac -> pb -> min -> compare -> select is nine ops; the plain
- * predictor's is eleven.
+/* Let lo and hi be the endpoints a and b. Paeth picks the sample
+ * closest to a + b - c. As c moves from lo to hi, the winner changes
+ * from hi to c to lo at the one-third and two-thirds points. Outside
+ * that interval the nearest endpoint still wins. Comparing 3c - a - b
+ * with lo and hi avoids division. Ties go to the endpoint, so only
+ * the open middle interval selects c. If lo == hi both endpoint masks
+ * can be set, and OR still returns that same value.
  *
- * The high byte of every input lane is zero. Byte adds wrap the
- * low byte modulo 256 and leave the high byte clear for packing.
- * SSE2 lacks abs_epi16; max(x, -x) is the standard substitute. */
+ * Signed saturating subtracts keep the compiler from reassociating
+ * (3c - b) - a. Only the last subtraction waits on the previous pixel
+ * a. The range [-510, 765] never reaches saturation. */
 /* A macro rather than a function: it takes four vectors, and 32-bit
  * MSVC - which griffin builds with this path on, retro_environment.h
  * defining __SSE2__ for /arch:SSE2 - passes only three __m128i
  * arguments by value and rejects the rest (C2719).  Every input is read
  * into a temporary before `out` is assigned, so out may name a. */
 #define RPNG_PAETH_STEP_EPI16(out, a, b, c, r) do { \
-   __m128i bc_     = _mm_sub_epi16((b), (c)); \
-   __m128i ac_     = _mm_sub_epi16((a), (c)); \
-   __m128i sm_     = _mm_add_epi16(bc_, ac_); \
-   __m128i z_      = _mm_setzero_si128(); \
-   __m128i pa_     = _mm_max_epi16(bc_, _mm_sub_epi16(z_, bc_)); \
-   __m128i pb_     = _mm_max_epi16(ac_, _mm_sub_epi16(z_, ac_)); \
-   __m128i pc_     = _mm_max_epi16(sm_, _mm_sub_epi16(z_, sm_)); \
-   __m128i not_a_  = _mm_cmpgt_epi16(pa_, _mm_min_epi16(pb_, pc_)); \
-   __m128i pick_c_ = _mm_cmpgt_epi16(pb_, pc_); \
-   __m128i sa_     = _mm_add_epi8((r), (a)); \
-   __m128i sb_     = _mm_add_epi8((r), (b)); \
-   __m128i sc_     = _mm_add_epi8((r), (c)); \
-   __m128i bc_sel_ = _mm_or_si128(_mm_andnot_si128(pick_c_, sb_), \
-                                  _mm_and_si128(   pick_c_, sc_)); \
-   (out)           = _mm_or_si128(_mm_andnot_si128(not_a_, sa_), \
-                                  _mm_and_si128(   not_a_, bc_sel_)); \
+   __m128i lo_ = _mm_min_epi16((a), (b)); \
+   __m128i hi_ = _mm_max_epi16((a), (b)); \
+   __m128i t_  = _mm_add_epi16(_mm_add_epi16((c), (c)), (c)); \
+   __m128i x_  = _mm_subs_epi16(_mm_subs_epi16(t_, (b)), (a)); \
+   __m128i gt_ = _mm_cmpgt_epi16(x_, lo_); \
+   __m128i lt_ = _mm_cmpgt_epi16(hi_, x_); \
+   __m128i ends_ = _mm_or_si128(_mm_andnot_si128(gt_, hi_), \
+                                 _mm_andnot_si128(lt_, lo_)); \
+   __m128i mid_ = _mm_and_si128(_mm_and_si128(gt_, lt_), (c)); \
+   (out) = _mm_add_epi8((r), _mm_or_si128(ends_, mid_)); \
 } while (0)
 
 /* Paeth reverse filter for any pixel stride from 1 to 8 bytes, i.e.
@@ -840,11 +827,7 @@ static void rpng_filter_avg_simd(uint8_t *decoded,
  * than i + bpp <= pitch - reading or writing past the scanline would be
  * out of bounds even though the extra lanes are discarded.
  *
- * Stride is a runtime value on purpose.  The chain through
- * rpng_paeth_predictor_epi16 is latency-bound, so the loop has cycles to
- * spare for a variable increment: measured throughput matches
- * per-stride specialized copies to within 1% at every bpp, without the
- * code size of six kernels. */
+ * A runtime stride lets all six pixel sizes share the same kernel. */
 static void rpng_filter_paeth_simd(uint8_t *decoded,
       const uint8_t *raw, const uint8_t *prev, size_t pitch, unsigned bpp)
 {
@@ -1725,16 +1708,21 @@ static void rpng_copy_line_rgba_sse2(uint32_t *data,
  * plus a channel swap.  Bounds and scalar tails as the SSE2 versions,
  * so the output is identical. */
 #if defined(RPNG_SSSE3)
-static RPNG_SSSE3_TARGET void rpng_copy_line_rgb_ssse3(uint32_t *data,
-      const uint8_t *src, unsigned width, bool supports_rgba)
+static RPNG_SSSE3_TARGET INLINE __m128i rpng_rgb8_mask(bool supports_rgba)
 {
-   unsigned i = 0;
    /* ABGR32 wants R,G,B in memory order, ARGB32 B,G,R; -1 zeroes */
-   const __m128i shuf = supports_rgba
+   return supports_rgba
          ? _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1,
                          6, 7, 8, -1, 9, 10, 11, -1)
          : _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1,
                          8, 7, 6, -1, 11, 10, 9, -1);
+}
+
+static RPNG_SSSE3_TARGET void rpng_copy_line_rgb_ssse3(uint32_t *data,
+      const uint8_t *src, unsigned width, bool supports_rgba)
+{
+   unsigned i = 0;
+   const __m128i shuf = rpng_rgb8_mask(supports_rgba);
    const __m128i ma   = _mm_set1_epi32((int)0xFF000000u);
 
    /* the load reads 4 bytes past the 12 consumed */
@@ -2081,8 +2069,8 @@ static void rpng_reverse_filter_copy_line_rgb(uint32_t *data,
 /* Four RGB16 pixels occupy 24 bytes. Overlapping loads at offsets 0
  * and 8 stay inside the group. Select each channel's high byte and
  * leave the alpha lanes clear for the opaque mask. */
-static RPNG_SSSE3_TARGET void rpng_copy_line_rgb16_ssse3(uint32_t *dst,
-      const uint8_t *src, unsigned width, bool rgba)
+static RPNG_SSSE3_TARGET INLINE __m128i rpng_rgb16_pixels(
+      __m128i lo, __m128i hi, bool rgba)
 {
    const __m128i opaque = _mm_set1_epi32((int)0xff000000);
    const __m128i low_mask = rgba
@@ -2091,19 +2079,93 @@ static RPNG_SSSE3_TARGET void rpng_copy_line_rgb16_ssse3(uint32_t *dst,
    const __m128i high_mask = rgba
          ? _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8, -1, 10, 12, 14, -1)
          : _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 8, -1, -1, -1, 14, 12, 10, -1);
+   return _mm_or_si128(opaque, _mm_or_si128(_mm_shuffle_epi8(lo, low_mask),
+         _mm_shuffle_epi8(hi, high_mask)));
+}
+
+static RPNG_SSSE3_TARGET void rpng_copy_line_rgb16_ssse3(uint32_t *dst,
+      const uint8_t *src, unsigned width, bool rgba)
+{
    while (width >= 4)
    {
       __m128i lo = _mm_loadu_si128((const __m128i*)src);
       __m128i hi = _mm_loadu_si128((const __m128i*)(src + 8));
-      __m128i colors = _mm_or_si128(_mm_shuffle_epi8(lo, low_mask),
-            _mm_shuffle_epi8(hi, high_mask));
-      _mm_storeu_si128((__m128i*)dst, _mm_or_si128(colors, opaque));
+      _mm_storeu_si128((__m128i*)dst, rpng_rgb16_pixels(lo, hi, rgba));
       width -= 4;
       src += 24;
       dst += 4;
    }
    if (width)
       rpng_reverse_filter_copy_line_rgb(dst, src, width, 16, rgba, false);
+}
+
+/* Retain the reconstructed bytes for the next row's predictor. */
+static RPNG_SSSE3_TARGET INLINE __m128i rpng_up_vector(uint8_t *raw,
+      const uint8_t *prev)
+{
+   __m128i v = _mm_add_epi8(_mm_loadu_si128((const __m128i*)raw),
+         _mm_loadu_si128((const __m128i*)prev));
+   _mm_storeu_si128((__m128i*)raw, v);
+   return v;
+}
+
+/* Three vectors hold sixteen RGB8 pixels. Align four 12-byte
+ * groups in registers without loading beyond the end of the row. */
+static RPNG_SSSE3_TARGET void rpng_filter_up_rgb8_ssse3(uint32_t *dst,
+      uint8_t *raw, const uint8_t *prev, unsigned width, bool rgba)
+{
+   const __m128i mask = rpng_rgb8_mask(rgba);
+   const __m128i alpha = _mm_set1_epi32((int)0xff000000);
+   while (width >= 16)
+   {
+      __m128i a = rpng_up_vector(raw, prev);
+      __m128i b = rpng_up_vector(raw + 16, prev + 16);
+      __m128i c = rpng_up_vector(raw + 32, prev + 32);
+      _mm_storeu_si128((__m128i*)dst,
+            _mm_or_si128(alpha, _mm_shuffle_epi8(a, mask)));
+      _mm_storeu_si128((__m128i*)(dst + 4),
+            _mm_or_si128(alpha, _mm_shuffle_epi8(_mm_alignr_epi8(b, a, 12), mask)));
+      _mm_storeu_si128((__m128i*)(dst + 8),
+            _mm_or_si128(alpha, _mm_shuffle_epi8(_mm_alignr_epi8(c, b, 8), mask)));
+      _mm_storeu_si128((__m128i*)(dst + 12),
+            _mm_or_si128(alpha, _mm_shuffle_epi8(_mm_srli_si128(c, 4), mask)));
+      dst += 16;
+      raw += 48;
+      prev += 48;
+      width -= 16;
+   }
+   if (width)
+   {
+      rpng_filter_up(raw, raw, prev, width * 3);
+      rpng_copy_line_rgb_ssse3(dst, raw, width, rgba);
+   }
+}
+
+/* Eight RGB16 pixels occupy exactly three vectors. Reconstruct each
+ * byte once for the next row and align the two four-pixel windows
+ * in registers for display. */
+static RPNG_SSSE3_TARGET void rpng_filter_up_rgb16_ssse3(uint32_t *dst,
+      uint8_t *raw, const uint8_t *prev, unsigned width, bool rgba)
+{
+   while (width >= 8)
+   {
+      __m128i a = rpng_up_vector(raw, prev);
+      __m128i b = rpng_up_vector(raw + 16, prev + 16);
+      __m128i c = rpng_up_vector(raw + 32, prev + 32);
+      _mm_storeu_si128((__m128i*)dst,
+            rpng_rgb16_pixels(a, _mm_alignr_epi8(b, a, 8), rgba));
+      _mm_storeu_si128((__m128i*)(dst + 4),
+            rpng_rgb16_pixels(_mm_alignr_epi8(c, b, 8), c, rgba));
+      dst += 8;
+      raw += 48;
+      prev += 48;
+      width -= 8;
+   }
+   if (width)
+   {
+      rpng_filter_up(raw, raw, prev, width * 6);
+      rpng_copy_line_rgb16_ssse3(dst, raw, width, rgba);
+   }
 }
 
 /* Each load covers two complete RGB16 pixels. Shuffle the big-endian
@@ -3360,6 +3422,23 @@ static int rpng_reverse_filter_copy_line(uint32_t *data,
          break;
 #endif
       case PNG_FILTER_UP:
+#ifdef RPNG_SSSE3
+         if (pngp->ssse3 && ihdr->color_type == PNG_IHDR_COLOR_RGB
+               && !ihdr->interlace && ((ihdr->depth == 8 && ihdr->width >= 16)
+                  || (ihdr->depth == 16 && ihdr->width >= 8))
+               && !pngp->want_10bit && !pngp->cms
+               && !(pngp->flags & RPNG_PROCESS_FLAG_TRNS_KEY))
+         {
+            if (ihdr->depth == 8)
+               rpng_filter_up_rgb8_ssse3(data, dec, pngp->prev_line,
+                     ihdr->width, pngp->supports_rgba);
+            else
+               rpng_filter_up_rgb16_ssse3(data, dec, pngp->prev_line,
+                     ihdr->width, pngp->supports_rgba);
+            pngp->prev_line = dec;
+            return IMAGE_PROCESS_NEXT;
+         }
+#endif
 #if defined(RPNG_AVX2) && defined(RPNG_SSSE3)
          if (pngp->avx2 && !pngp->cms && !ihdr->interlace
                && ihdr->color_type == PNG_IHDR_COLOR_RGBA
