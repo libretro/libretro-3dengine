@@ -118,7 +118,7 @@ Options for `make`:
 
 `engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11, Direct3D 12, Metal and deko3d, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh`, `tools/gen_air.py` and `tools/gen_dksh.sh` and commit the result. The first needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`, the second `glslangValidator` and an old LLVM, the third deko3d's `uam`; a normal build needs none of them.
 
-Metal gets AIR, the Apple Intermediate Representation, with no Metal source and none of Apple's tools in between: `tools/gen_air.py` translates the SPIR-V to it and writes the library Metal loads. It explains where to get the LLVM. `tools/metal_test.c` draws the example files with it on a Mac and compares the frames with known ones; GitHub runs it on every push that changes the code. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
+Metal gets AIR, the Apple Intermediate Representation, with no Metal source and none of Apple's tools in between: `tools/gen_air.py` translates the SPIR-V to it and writes the library Metal loads, for macOS 10.11, iOS 9, tvOS 9 and later. It explains where to get the LLVM. `tools/metal_test.c` draws the example files with it on a Mac and compares the frames with known ones; GitHub runs it on every push that changes the code. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
 
 ## Finding your way around
 

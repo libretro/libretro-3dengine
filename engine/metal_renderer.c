@@ -799,7 +799,8 @@ static void mtl_init_device(void)
 {
 #if TARGET_OS_IPHONE
    mtl.unified    = true;
-   mtl.tiled      = true;
+   /* Of iOS 10, like textures in tile memory alone */
+   mtl.tiled      = objc_getClass("MTLHeapDescriptor") != NULL;
    mtl.compressed = mtl_ask(mtl.dev, "supportsBCTextureCompression", false);
 #else
    SEL family     = sel_registerName("supportsFamily:");

@@ -6,33 +6,33 @@ other renderers' are made by gen_shaders.sh and gen_dksh.sh.
 There is no Metal source: the GLSL's SPIR-V is translated to AIR, the
 Apple Intermediate Representation, which is LLVM IR with functions and
 metadata of Apple's, and that is put in the .metallib container Metal loads.
-It is the AIR of Metal 2.0, for macOS 10.13, iOS 11 and tvOS 11 and later.
+It is the AIR of Metal 1.1, for macOS 10.11, iOS 9 and tvOS 9 and later. A
+system takes the AIR of every one before it.
 
-Needs glslangValidator, named by GLSLANG, and LLVM 4.0: Apple's bitcode is
-of that age, and systems of then cannot read what a later LLVM writes. The
-old wheel of llvmlite has it, whichever Python this runs in:
+Needs glslangValidator, named by GLSLANG, and opt of LLVM 3.5, named by
+OPT: Apple's bitcode was of that age then, and what a later LLVM writes such
+a system cannot read. From https://github.com/llvm/llvm-project, tag
+llvmorg-3.5.2, with a compiler of today:
 
-   pip download llvmlite==0.18.0 --no-deps --only-binary=:all: \\
-      --python-version 3.6 --implementation cp --abi cp36m \\
-      --platform manylinux1_x86_64
-
-LLVMLITE names the libllvmlite.so in it.
+   cmake llvm -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD= \\
+      -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\
+      -DCMAKE_CXX_FLAGS="-std=c++11 -w -fpermissive -include cstdint"
+   make opt
 """
 
-import ctypes
 import hashlib
-import multiprocessing
 import os
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 
-# Name, triple, SDK version and the container's platform
+# Name, triple, SDK version and the container's platform. Apple's compiler
+# makes tvOS 9 the same as iOS 9.
 TARGETS = (
-    ("tvos",  "air64-apple-tvos11.0.0",    (14, 2), 0x0001),
-    ("ios",   "air64-apple-ios11.0.0",     (14, 2), 0x0001),
-    ("macos", "air64-apple-macosx10.13.0", (11, 1), 0x8001),
+    ("ios",   "air64-apple-ios9.0.0",      (14, 2), 0x0001),
+    ("macos", "air64-apple-macosx10.11.0", (11, 1), 0x8001),
 )
 
 # What a resource is bound to in metal_renderer.c, by descriptor set and
@@ -57,7 +57,7 @@ TEXTURE = "%struct._texture_2d_t addrspace(1)*"
 SAMPLER = "%struct._sampler_t addrspace(2)*"
 SAMPLE  = ("<4 x float> @air.sample_texture_2d.v4f32(%s nocapture readonly%s, "
            "%s nocapture readonly%s, <2 x float>%s, i1%s, <2 x i32>%s, i1%s, "
-           "float%s, i32%s)")
+           "float%s)")
 
 
 def fail(why):
@@ -148,7 +148,7 @@ class Shader:
         self.declares[function] = "declare %s @%s(%s) #%d" % (
             result, function, ", ".join(a[0] for a in args),
             1 if kind == "readnone" else 3)
-        return self.value("call fast %s @%s(%s) #%d" % (
+        return self.value("call %s @%s(%s) #%d" % (
             result, function, ", ".join("%s %s" % a for a in args),
             1 if kind == "readnone" else 3))
 
@@ -308,8 +308,8 @@ class Shader:
             self.pointers[w[1]] = ("slot", kind, base[2])
         elif base[0] == "buffer":
             place = self.value(
-                "getelementptr inbounds %%b%d, %%b%d addrspace(1)* %s, i64 0, "
-                "%s" % (base[1].count, base[1].count, base[2],
+                "getelementptr inbounds %%b%d addrspace(1)* %s, i64 0, "
+                "%s" % (base[1].count, base[2],
                         ", ".join("i32 %d" % i for i in index)))
             self.pointers[w[1]] = ("memory", kind, place)
         elif base[0] == "slot" and len(index) == 1:
@@ -326,12 +326,11 @@ class Shader:
             self.values[w[1]] = (kind, pointer[2])
         elif pointer[0] == "slot":
             self.values[w[1]] = (kind, self.value(
-                "load %s, %s* %s, align 16" % (kind.ir(), kind.ir(),
-                                               pointer[2])))
+                "load %s* %s, align 16" % (kind.ir(), pointer[2])))
         elif pointer[0] == "element":
             whole = pointer[2][1]
-            value = self.value("load %s, %s* %s, align 16"
-                               % (whole.ir(), whole.ir(), pointer[2][2]))
+            value = self.value("load %s* %s, align 16"
+                               % (whole.ir(), pointer[2][2]))
             self.values[w[1]] = (kind, self.value(
                 "extractelement %s %s, i32 %d" % (whole.ir(), value,
                                                   pointer[3])))
@@ -339,16 +338,16 @@ class Shader:
             columns = []
             for i in range(kind.count):
                 place = self.value(
-                    "getelementptr inbounds %s, %s addrspace(1)* %s, i64 0, "
-                    "i64 %d" % (kind.ir(), kind.ir(), pointer[2], i))
+                    "getelementptr inbounds %s addrspace(1)* %s, i64 0, "
+                    "i64 %d" % (kind.ir(), pointer[2], i))
                 columns.append(self.value(
-                    "load %s, %s addrspace(1)* %s, align 16"
-                    % (kind.elem.ir(), kind.elem.ir(), place)))
+                    "load %s addrspace(1)* %s, align 16"
+                    % (kind.elem.ir(), place)))
             self.values[w[1]] = (kind, columns)
         else:
             self.values[w[1]] = (kind, self.value(
-                "load %s, %s addrspace(1)* %s, align %d"
-                % (kind.ir(), kind.ir(), pointer[2], kind.size())))
+                "load %s addrspace(1)* %s, align %d"
+                % (kind.ir(), pointer[2], kind.size())))
 
     def op_62(self, w):          # Store
         pointer    = self.pointers[w[0]]
@@ -410,7 +409,7 @@ class Shader:
 
     def op_184(self, w):         # FOrdLessThan
         kind = self.values[w[2]][0]
-        self.result(w, self.value("fcmp fast olt %s %s, %s"
+        self.result(w, self.value("fcmp olt %s %s, %s"
             % (kind.ir(), self.values[w[2]][1], self.values[w[3]][1])))
 
     def op_79(self, w):          # VectorShuffle
@@ -446,12 +445,12 @@ class Shader:
     def op_87(self, w):          # ImageSampleImplicitLod
         ident = self.pointers[w[2]][2]
         self.declares["air.sample_texture_2d.v4f32"] = "declare " \
-            + SAMPLE % (TEXTURE, "", SAMPLER, "", "", "", "", "", "", "") \
+            + SAMPLE % (TEXTURE, "", SAMPLER, "", "", "", "", "", "") \
             + " #2"
-        self.result(w, self.value("call fast " + SAMPLE % (
+        self.result(w, self.value("call " + SAMPLE % (
             TEXTURE, " %%arg%d" % ident, SAMPLER, " %%samp%d" % ident,
             " " + self.values[w[3]][1], " true", " zeroinitializer", " false",
-            " 0.0", " 0") + " #2"))
+            " 0.0") + " #2"))
 
     def op_12(self, w):          # ExtInst
         kind = self.types[w[0]]
@@ -564,8 +563,7 @@ class Shader:
                 structs.append("%%b%d = type { %s }" % (kind.count, ", ".join(
                     m.ir() for m in kind.members)))
                 buffers.append((
-                    "%%b%d addrspace(1)* nocapture readonly "
-                    "dereferenceable(%d)" % (kind.count, size),
+                    "%%b%d addrspace(1)* nocapture readonly" % kind.count,
                     "%%arg%d" % ident,
                     '!"air.buffer", !"air.buffer_size", i32 %d, '
                     '!"air.location_index", i32 %d, i32 1, !"air.read", '
@@ -607,7 +605,7 @@ class Shader:
                 info += (', !"air.arg_type_name", !"%s", !"air.arg_name", '
                          '!"%s"' % (kind.msl(), name))
             else:
-                info = ('!"air.render_target", i32 %d, i32 0, '
+                info = ('!"air.render_target", i32 %d, '
                         '!"air.arg_type_name", !"%s"' % (location, kind.msl()))
             out.append((location, kind, ident, info))
         return [o[1:] for o in sorted(out, key=lambda o: o[0])]
@@ -627,13 +625,12 @@ class Shader:
                                              if not b.startswith(" ")))
         result        = outs[0][0].ir() if self.model == "fragment" \
             else "<{ " + ", ".join(o[0].ir() for o in outs) + " }>"
-        text  = ['source_filename = "%s"' % self.entry,
-                 'target datalayout = "%s"' % LAYOUT,
+        text  = ['target datalayout = "%s"' % LAYOUT,
                  'target triple = "%s"' % triple, ""]
         text += structs
         text += ["%struct._texture_2d_t = type opaque",
                  "%struct._sampler_t = type opaque", "",
-                 "define %s @%s(%s) local_unnamed_addr #0 {" % (
+                 "define %s @%s(%s) #0 {" % (
                      result, self.entry,
                      ", ".join("%s %s" % a[:2] for a in args))]
         text += [self.body[first]]
@@ -643,8 +640,8 @@ class Shader:
         text += ["leave:"]
         value = "undef"
         for i, o in enumerate(outs):
-            text.append("  %%r%d = load %s, %s* %%out%d, align 16"
-                        % (i, o[0].ir(), o[0].ir(), o[1]))
+            text.append("  %%r%d = load %s* %%out%d, align 16"
+                        % (i, o[0].ir(), o[1]))
             if self.model == "vertex":
                 text.append("  %%s%d = insertvalue %s %s, %s %%r%d, %d" % (
                     i, result, value, o[0].ir(), i, i))
@@ -654,11 +651,11 @@ class Shader:
         text += sorted(self.declares.values())
         text += ["",
             "attributes #0 = { %snounwind %s }" % (
-                "convergent " if self.model == "fragment" else "norecurse ",
+                "noduplicate " if self.model == "fragment" else "",
                 FUNCTION_ATTRS),
             "attributes #1 = { nounwind readnone }",
-            "attributes #2 = { argmemonly convergent nounwind readonly }",
-            "attributes #3 = { convergent nounwind }", "",
+            "attributes #2 = { noduplicate nounwind readonly }",
+            "attributes #3 = { noduplicate nounwind }", "",
             "!llvm.module.flags = !{!0, !1}",
             "!llvm.ident = !{!2}",
             "!air.version = !{!3}",
@@ -668,8 +665,8 @@ class Shader:
             '!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 %d, i32 %d]}' % sdk,
             '!1 = !{i32 1, !"wchar_size", i32 4}',
             '!2 = !{!"libretro 3dengine gen_air.py"}',
-            "!3 = !{i32 2, i32 0, i32 0}",
-            '!4 = !{!"Metal", i32 2, i32 0, i32 0}',
+            "!3 = !{i32 1, i32 8, i32 0}",
+            '!4 = !{!"Metal", i32 1, i32 1, i32 0}',
             '!5 = !{!"air.compile.denorms_disable"}',
             '!6 = !{!"air.compile.fast_math_enable"}',
             '!7 = !{!"air.compile.framebuffer_fetch_disable"}',
@@ -679,75 +676,40 @@ class Shader:
             "!9 = !{%s}" % ", ".join("!{%s}" % o[2] for o in outs),
             "!10 = !{%s}" % ", ".join("!{i32 %d, %s}" % (i, a[2])
                                       for i, a in enumerate(args)), ""]
+        # Metadata had a type then: each string and node is marked, but not
+        # what the numbered and the named ones themselves are
+        for i, line in enumerate(text):
+            if not line.startswith("!"):
+                continue
+            name, value = line.split(" = ", 1)
+            if name[1:].isdigit():
+                value = re.sub(r'!(?=["{0-9])', "metadata !", value)
+            text[i] = name + " = " + value
         return "\n".join(text)
 
 
 # ---- LLVM ----------------------------------------------------------------
 
-class Llvm:
-    PASSES = ("SROA", "InstructionCombining", "CFGSimplification", "GVN",
-              "InstructionCombining", "CFGSimplification",
-              "DeadCodeElimination")
-
-    def __init__(self, path):
-        pointer = ctypes.c_void_p
-        string  = ctypes.c_char_p
-        size    = ctypes.c_size_t
-        self.lib = lib = ctypes.CDLL(path)
-        lib.LLVMPY_GetGlobalContext.restype    = pointer
-        lib.LLVMPY_ParseAssembly.restype       = pointer
-        lib.LLVMPY_ParseAssembly.argtypes      = [
-            pointer, string, ctypes.POINTER(string)]
-        lib.LLVMPY_VerifyModule.argtypes       = [
-            pointer, ctypes.POINTER(string)]
-        lib.LLVMPY_CreatePassManager.restype   = pointer
-        lib.LLVMPY_RunPassManager.argtypes     = [pointer, pointer]
-        lib.LLVMPY_PrintModuleToString.argtypes = [
-            pointer, ctypes.POINTER(string)]
-        lib.LLVMPY_WriteBitcodeToString.argtypes = [
-            pointer, ctypes.POINTER(pointer), ctypes.POINTER(size)]
-        lib.LLVMPY_SetCommandLine.argtypes     = [string, string]
-        for name in self.PASSES:
-            getattr(lib, "LLVMPY_Add%sPass" % name).argtypes = [pointer]
-        # Apple's has no index of the metadata
-        lib.LLVMPY_SetCommandLine(b"gen_air",
-                                  b"-bitcode-mdindex-threshold=1000000")
-
-    def compile(self, text):
-        """Bitcode and the text of what is in it"""
-        lib    = self.lib
-        error  = ctypes.c_char_p()
-        module = lib.LLVMPY_ParseAssembly(lib.LLVMPY_GetGlobalContext(),
-                                          text.encode(), ctypes.byref(error))
-        if not module:
-            fail(error.value.decode() + "\n" + text)
-        passes = lib.LLVMPY_CreatePassManager()
-        for name in self.PASSES:
-            getattr(lib, "LLVMPY_Add%sPass" % name)(passes)
-        lib.LLVMPY_RunPassManager(passes, module)
-        if lib.LLVMPY_VerifyModule(module, ctypes.byref(error)):
-            fail(error.value.decode())
-        printed = ctypes.c_char_p()
-        lib.LLVMPY_PrintModuleToString(module, ctypes.byref(printed))
-        data    = ctypes.c_void_p()
-        size    = ctypes.c_size_t()
-        lib.LLVMPY_WriteBitcodeToString(module, ctypes.byref(data),
-                                        ctypes.byref(size))
-        printed = printed.value.decode()
-        code    = ctypes.string_at(data, size.value)
-        # For Apple's systems LLVM puts it in a wrapper of 16 byte units
-        if code[:4] != b"\xde\xc0\x17\x0b" or len(code) % 16:
-            fail("not wrapped bitcode")
-        if "@llvm." in printed or "alloca" in printed:
-            fail("something LLVM's own is left\n" + printed)
-        return code, printed
+PASSES = ("-sroa", "-instcombine", "-simplifycfg", "-gvn", "-instcombine",
+          "-simplifycfg", "-dce")
 
 
-def compile_module(job):
-    """In a process of its own. There is one LLVM context, and the second
-    %struct._texture_2d_t in it gets another name: that name is how Metal
-    knows a texture."""
-    return Llvm(job[0]).compile(job[1])
+def compile_module(text):
+    """Bitcode and the text of what is in it"""
+    def opt(*options):
+        done = subprocess.run((os.environ["OPT"],) + PASSES + options,
+                              input=text.encode(), stdout=subprocess.PIPE)
+        if done.returncode:
+            fail("LLVM does not take\n" + text)
+        return done.stdout
+    printed = opt("-S").decode()
+    code    = opt()
+    if "@llvm." in printed or "alloca" in printed:
+        fail("something LLVM's own is left\n" + printed)
+    # For Apple's systems LLVM puts it in a wrapper of 16 byte units
+    if code[:4] != b"\xde\xc0\x17\x0b" or len(code) % 16:
+        fail("not wrapped bitcode")
+    return code, printed
 
 
 # ---- .metallib -----------------------------------------------------------
@@ -756,8 +718,8 @@ def tag(name, data):
     return name + struct.pack("<H", len(data)) + data
 
 
-def sized(data):
-    return struct.pack("<I", len(data) + 4) + data
+def sized(data, itself=0):
+    return struct.pack("<I", len(data) + itself) + data
 
 
 def metallib(functions, platform):
@@ -778,8 +740,7 @@ def metallib(functions, platform):
             + tag(b"HASH", hashlib.sha256(blob).digest())
             + tag(b"OFFT", struct.pack("<3Q", len(public), len(private),
                                        len(code)))
-            + tag(b"VERS", struct.pack("<4H", 2, 0, 2, 0))
-            + tag(b"MDSZ", struct.pack("<Q", len(blob))) + b"ENDT")
+            + tag(b"VERS", struct.pack("<4H", 1, 8, 1, 1)) + b"ENDT", 4)
         public  += sized(infos + b"ENDT")
         private += sized(b"ENDT")
         code    += blob
@@ -809,9 +770,8 @@ def words(name, data):
 def main():
     shaders = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "engine", "shaders")
-    library = os.environ.get("LLVMLITE")
-    if not library:
-        fail("LLVMLITE has to name a libllvmlite.so with LLVM 4.0")
+    if not os.environ.get("OPT"):
+        fail("OPT has to name the opt of LLVM 3.5")
     spirv   = {}
     with tempfile.TemporaryDirectory() as temp:
         for name in ("mesh.vert", "mesh.frag"):
@@ -830,14 +790,10 @@ def main():
                "mesh.frag. */\n\n#include <stdint.h>\n" \
                "#include <TargetConditionals.h>\n"
     keep     = sys.argv[1] if len(sys.argv) > 1 else None
-    with multiprocessing.Pool(1, maxtasksperchild=1) as pool:
-        compiled = pool.map(compile_module, [
-            (library, shader.module(target[1], target[2]))
-            for target in TARGETS for shader in entries], 1)
     for target, triple, sdk, platform in TARGETS:
         functions = []
         for shader in entries:
-            code, printed = compiled.pop(0)
+            code, printed = compile_module(shader.module(triple, sdk))
             functions.append((shader.entry, 0 if shader.model == "vertex"
                               else 1, shader.attributes(), code))
             if keep:
@@ -845,9 +801,8 @@ def main():
                         target, shader.entry)), "w") as f:
                     f.write(printed)
         blob  = metallib(functions, platform)
-        # TARGET_OS_IPHONE is all of them but macOS
-        text += {"tvos": "\n#if TARGET_OS_TV",
-                 "ios": "\n#elif TARGET_OS_IPHONE",
+        # TARGET_OS_IPHONE is tvOS as well
+        text += {"ios": "\n#if TARGET_OS_IPHONE",
                  "macos": "\n#else"}[target]
         text += words("mesh_air", blob)
         if keep:
