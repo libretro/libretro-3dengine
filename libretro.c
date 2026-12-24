@@ -633,6 +633,11 @@ static bool try_hw_context(const struct hw_context *context)
       hw_render.depth              = true;
       hw_render.bottom_left_origin = true;
    }
+#ifdef HAVE_METAL
+   /* Everything stays loaded when the frontend restarts its video */
+   if (context->renderer == &renderer_metal)
+      hw_render.cache_context = true;
+#endif
 #if defined(HAVE_DEKO3D) && !defined(__SWITCH2__)
    /* Where the frontend's device has it, see libretro_deko3d.h */
    if (context->renderer == &renderer_deko3d)
