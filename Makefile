@@ -323,8 +323,14 @@ else
 	LD = $(CC)
 endif
 
-%.o: %.c
-	$(CC) $(CFLAGS) -c $(OBJOUT)$@ $<
+# What each file includes, written by the compiler: without it a changed
+# header leaves object files that do not agree on a struct.
+ifeq (,$(findstring msvc,$(platform))$(findstring qnx,$(platform)))
+DEPFLAGS = -MMD -MP
+endif
+
+%.o: %.c Makefile Makefile.common
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $(OBJOUT)$@ $<
 
 ifeq ($(platform), theos_ios)
 COMMON_FLAGS := -DIOS $(COMMON_DEFINES) $(INCFLAGS) -I$(THEOS_INCLUDE_PATH) -Wno-error
@@ -347,7 +353,10 @@ else
 endif
 
 clean:
-	rm -f $(OBJECTS) $(TARGET) $(TARGET_NRO)
+	rm -f $(OBJECTS) $(OBJECTS:.o=.d) $(TARGET) $(TARGET_NRO)
 
 .PHONY: clean
 endif
+
+# After the first target, which is the one that make builds
+-include $(OBJECTS:.o=.d)
