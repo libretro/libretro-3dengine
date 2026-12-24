@@ -282,10 +282,9 @@ struct rpng_process
     * task_image_load_free.  The caller's pointer now never moves. */
    uint32_t *out_cursor;
    size_t    out_stride;      /* pixels from one output row to the next:
-                               * the image's row stride, zero during
-                               * scattering, or twice the image's
-                               * row stride for Adam7 pass 7, written in
-                               * place                                   */
+                               * zero when scattering or rotating direct
+                               * callback rows, twice the image stride
+                               * for in-place Adam7 pass 7             */
    size_t    image_stride;    /* pixels from one row of the image to the
                                * next: its width, or what
                                * rpng_set_output was given               */
@@ -391,12 +390,10 @@ struct rpng
     * (10-bit) instead of narrowing to 8-bit ARGB, so HDR PNGs can reach a
     * 10-bit display path. Ignored for 8-bit sources. */
    bool want_10bit;
-   /* A row or pair for callbacks. Only direct RGBA needs a second
-    * pair to keep the previous predictor alive across steps. */
+   /* A row pair for callbacks, followed by any Adam7 storage. */
    const struct rpng_out_rows *rows;
    uint32_t *rows_buf;
    unsigned  rows_next;
-   unsigned  rows_half;
    /* Zeroed with the decoder. process points here during a decode. */
    struct rpng_process state;
    uint32_t palette[256];
@@ -3357,6 +3354,8 @@ static int rpng_reverse_filter_init(const struct png_ihdr *ihdr,
           * full image does not fit. Earlier passes have released it. */
          if (pngp->pass_pos == ARRAY_SIZE(rpng_passes) - 1)
          {
+            /* Full-width odd rows have a regular output stride. */
+            pngp->ihdr.interlace = 0;
             if (pngp->ring_size < pngp->inflate_buf_size)
             {
                size_t line = (size_t)pass_pitch + 1;
@@ -3852,7 +3851,7 @@ static INLINE void rpng_reverse_filter_convert(uint32_t *data,
  * identity (rpng_reverse_filter_copy_line_rgba's memcpy).  Every
  * kernel reads raw and writes the line it is given, so the output row
  * is that line and the row above it the prev, and the copy out of the
- * inflate ring is gone.  Interlaced images keep the ring path. */
+ * inflate ring is gone.  Scattered passes keep the ring path. */
 static INLINE int rpng_unfilter_direct(const struct png_ihdr *ihdr,
       const struct rpng_process *pngp)
 {
@@ -4080,7 +4079,11 @@ static int rpng_reverse_filter_regular_iterate(
             {
                /* Straight into the two output rows */
                dec0 = (uint8_t*)pngp->out_cursor;
-               dec1 = (uint8_t*)(pngp->out_cursor + pngp->out_stride);
+               /* For direct callbacks the second slot holds prev.
+                * Both RGBA8 pair kernels read each predictor pixel
+                * before the trailing row overwrites it. */
+               dec1 = (uint8_t*)(pngp->out_stride
+                     ? pngp->out_cursor + pngp->out_stride : pngp->rows_out);
             }
             else
             {
@@ -4210,7 +4213,8 @@ static int rpng_reverse_filter_adam7_iterate(uint32_t **data_,
    /* Keep borrowed output intact until the inflater has saved its
     * history at the slice boundary, or the whole image is ready. */
    if (pngp->borrowed_end && pngp->avail_out
-         && !(pngp->flags & RPNG_PROCESS_FLAG_INFLATE_INITIALIZED))
+         && !(pngp->flags & (RPNG_PROCESS_FLAG_INFLATE_INITIALIZED
+               | RPNG_PROCESS_FLAG_P7_RING)))
       return RPNG_FILTER_WAIT;
 
    if ((ret = rpng_reverse_filter_init(ihdr, pngp)) == 1)
@@ -4483,6 +4487,9 @@ static int rpng_load_image_argb_process_inflate_init(
       slice = (uint32_t)bound;
       if (!slice)  /* ring momentarily full; filters must drain first */
          return 0;
+      /* The seventh pass saves its raw history at each full wrap. */
+      if (bounded && !flat && !wpos)
+         process->borrowed_end = 0;
       /* After wrapping, only the space released by the filter is
        * writable. Grow that binding as more rows are released, so
        * backward distances still address the same ring. */
@@ -4502,12 +4509,14 @@ static int rpng_load_image_argb_process_inflate_init(
              && process->stream_backend->define(process->stream,
                    single ? "output_history" : "output_ring", slice)))
          process->borrowed_end = process->inflated_total + slice;
-      /* Passes 1-6 already wait for all their samples. Pass 7
-       * filters rows as they arrive, so it cannot promise this. */
-      else if (bounded && flat && process->pass_size <= UINT32_MAX
+      /* Passes 1-6 retain every sample. In pass 7 only direct RGBA
+       * leaves the raw samples intact as each row is delivered. */
+      else if (bounded && (flat || rpng_unfilter_direct(&process->ihdr, process))
+            && process->pass_size <= UINT32_MAX
             && process->stream_backend->define
             && process->stream_backend->define(process->stream,
-                  "defer_window", (uint32_t)process->pass_size))
+                  "defer_window", (uint32_t)(flat ? process->pass_size
+                                                 : process->ring_size)))
          process->borrowed_end = process->inflated_total + slice;
    }
 
@@ -4638,7 +4647,7 @@ static void rpng_rows_flush_adam7(void *user)
    rpng_t *rpng           = (rpng_t*)user;
    struct rpng_process *p = rpng->process;
    size_t   w             = rpng->ihdr.width;
-   uint32_t *half         = rpng->rows_buf;
+   uint32_t *half         = p->rows_out;
    unsigned r;
 
    if (p->h == rpng->rows_next)
@@ -4660,7 +4669,14 @@ static void rpng_rows_flush_adam7(void *user)
          rpng->rows->done(rpng->rows->user, 2 * r + 1, (const uint8_t*)row);
    }
    rpng->rows_next = p->h;
-   p->out_cursor = rpng->rows_buf;
+   /* Direct RGBA keeps its last output as the next predictor. The
+    * initial pair precedes the even rows, so after h callbacks the
+    * next pair can occupy slots h and h+1: both precede the first
+    * unread even row at h+2. Narrow samples keep the fixed pair. */
+   if (rpng_unfilter_direct(&p->ihdr, p))
+      p->rows_out = p->out_cursor;
+   else
+      p->out_cursor = p->rows_out;
 }
 
 /* Keep callback storage outside the active ring, including when
@@ -4714,7 +4730,7 @@ static int rpng_load_image_argb_process_output_init(
 
    if (rpng->rows)
    {
-      size_t count = rpng_unfilter_direct(&rpng->ihdr, process) ? 4 : 2;
+      size_t count = 2;
       size_t even_bytes = 0;
       size_t row_bytes;
       if (rpng->ihdr.interlace)
@@ -4753,7 +4769,6 @@ static int rpng_load_image_argb_process_output_init(
       }
       *data           = NULL;
       rpng->rows_next = 0;
-      rpng->rows_half = 0;
    }
    /* The caller's own memory (rpng_set_output): nothing to allocate */
    else if (rpng->out_dst)
@@ -4801,6 +4816,12 @@ static int rpng_load_image_argb_process_output_init(
                                          : rpng->ihdr.width;
    process->out_cursor   = rpng->rows ? rpng->rows_buf : *data;
    process->out_stride   = process->image_stride;
+   if (rpng->rows && rpng_unfilter_direct(&rpng->ihdr, process))
+   {
+      /* The flush rotates these two slots after each delivered row. */
+      process->out_stride = 0;
+      process->rows_out   = process->out_cursor + rows_w;
+   }
 
    process->flags |= RPNG_PROCESS_FLAG_OUTPUT_INITIALIZED;
    return 0;
@@ -5475,14 +5496,21 @@ static void rpng_rows_flush(rpng_t *rpng)
 {
    struct rpng_process *p = rpng->process;
    size_t   w             = rpng->ihdr.width;
-   uint32_t *half         = rpng->rows_buf + (size_t)rpng->rows_half * 2 * w;
    unsigned y;
 
    if (p->h == rpng->rows_next)
       return;
    for (y = rpng->rows_next; y < p->h; y++)
    {
-      uint32_t *row = half + (size_t)(y - rpng->rows_next) * w;
+      uint32_t *row;
+      if (!p->out_stride)
+      {
+         row = p->out_cursor;
+         p->out_cursor = p->rows_out;
+         p->rows_out = row;
+      }
+      else
+         row = rpng->rows_buf + (size_t)(y - rpng->rows_next) * w;
 #ifdef MSB_FIRST
       size_t x;
       for (x = 0; x < w; x++)
@@ -5496,9 +5524,8 @@ static void rpng_rows_flush(rpng_t *rpng)
          rpng->rows->done(rpng->rows->user, y, (const uint8_t*)row);
    }
    rpng->rows_next = p->h;
-   if (rpng_unfilter_direct(&rpng->ihdr, p))
-      rpng->rows_half ^= 1;
-   p->out_cursor   = rpng->rows_buf + (size_t)rpng->rows_half * 2 * w;
+   if (p->out_stride)
+      p->out_cursor = rpng->rows_buf;
 }
 
 bool rpng_set_rows(rpng_t *rpng, const struct rpng_out_rows *rows)
