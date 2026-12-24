@@ -165,15 +165,15 @@ else ifneq (,$(findstring webos,$(platform)))
    endif
    HAVE_VULKAN = 0
 
-# Nintendo Switch. The deko3d renderer needs a RetroArch that is built
-# with HAVE_DEKO3D=1 too, which is what links the library; for one that is
-# not, build the core with HAVE_DEKO3D=0.
+# Nintendo Switch. HAVE_DEKO3D=1 adds the deko3d renderer. RetroArch has
+# to be built with it as well, since that is what links the library, and
+# has it off by default like this.
 else ifeq ($(platform), libnx)
    include $(DEVKITPRO)/libnx/switch_rules
    TARGET := $(TARGET_NAME)_libretro_$(platform).a
    fpic := -fPIE
    STATIC_LINKING=1
-   HAVE_DEKO3D := 1
+   HAVE_DEKO3D ?= 0
 
    CFLAGS += -march=armv8-a+crc -mtune=cortex-a57 -mtp=soft -mcpu=cortex-a57+crc+fp+simd \
              -ffunction-sections -fdata-sections -ftls-model=local-exec \

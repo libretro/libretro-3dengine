@@ -99,11 +99,12 @@ This makes `3dengine_libretro.so`, `.dll` or `.dylib`, or for the Nintendo Switc
 | Windows (MinGW) | `make` | OpenGL, Vulkan, Direct3D 9, 11 and 12 |
 | macOS | `make` | OpenGL |
 | Android | `ndk-build` | OpenGL ES 2, Vulkan |
-| Nintendo Switch | `make platform=libnx` | OpenGL, deko3d |
+| Nintendo Switch | `make platform=libnx` | OpenGL |
+| Nintendo Switch, deko3d | `make platform=libnx HAVE_DEKO3D=1` | OpenGL, deko3d |
 
 The Makefile also has targets for iOS, tvOS, webOS, Emscripten, Switch 2 and older versions of MSVC.
 
-The Nintendo Switch build needs devkitPro's `switch-dev` and `switch-mesa` packages, and a RetroArch built with `HAVE_DEKO3D=1`, which has the deko3d library. For a RetroArch without it, build the core with `HAVE_DEKO3D=0`.
+The Nintendo Switch build needs devkitPro's `switch-dev` and `switch-mesa` packages. It makes a library that RetroArch is linked with, and `HAVE_DEKO3D` has to be the same for both: RetroArch brings the deko3d library.
 
 Options for `make`:
 

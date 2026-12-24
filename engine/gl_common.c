@@ -58,7 +58,7 @@ static struct
 gl_draw_instanced_t gl_draw_instanced;
 gl_divisor_t gl_divisor;
 
-/* Neither of glsym's lists has the core functions. */
+/* By name: glsym has the core functions for OpenGL but not for OpenGL ES. */
 static void gl_common_init_instancing(void)
 {
    const char *draw       = NULL;
