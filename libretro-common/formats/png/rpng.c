@@ -2552,8 +2552,7 @@ static void rpng_filter_up_rgba16_avx2(uint32_t *dst, uint8_t *raw,
  * the splatted word with 0xFF000000 forces the alpha lane regardless
  * of g.  Depth 16 keeps the high byte only, matching the scalar path
  * (PNG stores samples big-endian, so the high byte is the even one).
- * Sub-byte depths (1/2/4) stay on the scalar bit walker: they multiply
- * out through mul_table and are rare enough not to matter. */
+ * Packed depths use the scalar bit walker when AVX2 is unavailable. */
 #if defined(RPNG_SIMD_SSE2)
 static unsigned rpng_copy_line_bw8_sse2(uint32_t *data,
       const uint8_t *decoded, unsigned width)
@@ -2849,6 +2848,45 @@ static void rpng_palette_avx2(uint32_t *dst, const uint8_t *src,
 #endif
 
 #if defined(RPNG_AVX2)
+/* Repeat the palette across eight lanes so only the low one or two
+ * index bits affect each permutation. PNG packs the left pixel first,
+ * starting at the high bit of each byte. */
+__attribute__((target("avx2")))
+static unsigned rpng_palette_small_avx2(uint32_t *dst, const uint8_t *src,
+      unsigned width, unsigned depth, const uint32_t *palette)
+{
+   unsigned x = 0;
+   if (depth == 1)
+   {
+      const __m256i colors = _mm256_broadcastq_epi64(
+            _mm_loadl_epi64((const __m128i*)palette));
+      const __m256i shifts = _mm256_setr_epi32(7,6,5,4,3,2,1,0);
+      for (; width - x >= 8; x += 8, src++)
+      {
+         __m256i indices = _mm256_srlv_epi32(_mm256_set1_epi32(*src), shifts);
+         _mm256_storeu_si256((__m256i*)(dst + x),
+               _mm256_permutevar8x32_epi32(colors, indices));
+      }
+   }
+   else
+   {
+      const __m256i colors = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128((const __m128i*)palette));
+      /* The first PNG byte occupies the low half of the x86 word. */
+      const __m256i shifts = _mm256_setr_epi32(6,4,2,0,14,12,10,8);
+      for (; width - x >= 8; x += 8, src += 2)
+      {
+         uint16_t packed;
+         __m256i indices;
+         memcpy(&packed, src, sizeof(packed));
+         indices = _mm256_srlv_epi32(_mm256_set1_epi32(packed), shifts);
+         _mm256_storeu_si256((__m256i*)(dst + x),
+               _mm256_permutevar8x32_epi32(colors, indices));
+      }
+   }
+   return x;
+}
+
 /* Keep all sixteen colors in two registers. The low three index bits
  * select a color in each half and bit three selects the half. */
 __attribute__((target("avx2")))
@@ -3036,6 +3074,32 @@ static void rpng_reverse_filter_copy_line_plt(uint32_t *data,
          break;
    }
 }
+
+#if defined(RPNG_AVX2)
+/* Packed grayscale uses the same indices as indexed PNG. The fixed
+ * ramps match the scalar expansion before color management and tRNS. */
+static const uint32_t rpng_gray1[] = { 0xff000000, 0xffffffff };
+static const uint32_t rpng_gray2[] = {
+   0xff000000, 0xff555555, 0xffaaaaaa, 0xffffffff
+};
+static const uint32_t rpng_gray4[] = {
+   0xff000000, 0xff111111, 0xff222222, 0xff333333,
+   0xff444444, 0xff555555, 0xff666666, 0xff777777,
+   0xff888888, 0xff999999, 0xffaaaaaa, 0xffbbbbbb,
+   0xffcccccc, 0xffdddddd, 0xffeeeeee, 0xffffffff
+};
+
+static void rpng_expand_packed(uint32_t *dst, const uint8_t *src,
+      unsigned width, unsigned depth, const uint32_t *palette)
+{
+   unsigned x = depth == 4
+         ? rpng_palette4_avx2(dst, src, width, palette)
+         : rpng_palette_small_avx2(dst, src, width, depth, palette);
+   if (x < width)
+      rpng_reverse_filter_copy_line_plt(dst + x, src + (x / 8) * depth,
+            width - x, depth, palette);
+}
+#endif
 
 static void rpng_pass_geom(const struct png_ihdr *ihdr,
       unsigned width, unsigned height,
@@ -3542,6 +3606,15 @@ static void rpng_reverse_filter_convert_line(uint32_t *data,
    switch (ihdr->color_type)
    {
       case PNG_IHDR_COLOR_GRAY:
+#if defined(RPNG_AVX2)
+         if (pngp->avx2 && ihdr->depth <= 4 && ihdr->width >= 32)
+         {
+            const uint32_t *gray = ihdr->depth == 1 ? rpng_gray1
+                  : ihdr->depth == 2 ? rpng_gray2 : rpng_gray4;
+            rpng_expand_packed(data, decoded, ihdr->width, ihdr->depth, gray);
+            break;
+         }
+#endif
          rpng_reverse_filter_copy_line_bw(data, decoded, ihdr->width,
                ihdr->depth);
          break;
@@ -3568,12 +3641,9 @@ static void rpng_reverse_filter_convert_line(uint32_t *data,
          break;
       case PNG_IHDR_COLOR_PLT:
 #if defined(RPNG_AVX2)
-         if (pngp->avx2 && ihdr->depth == 4 && ihdr->width >= 32)
+         if (pngp->avx2 && ihdr->depth <= 4 && ihdr->width >= 32)
          {
-            unsigned x = rpng_palette4_avx2(data, decoded, ihdr->width, pngp->palette);
-            if (x < ihdr->width)
-               rpng_reverse_filter_copy_line_plt(data + x, decoded + x / 2,
-                     ihdr->width - x, 4, pngp->palette);
+            rpng_expand_packed(data, decoded, ihdr->width, ihdr->depth, pngp->palette);
             break;
          }
 #endif
