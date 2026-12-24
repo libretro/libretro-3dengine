@@ -301,8 +301,7 @@ struct rpng_process
    size_t avail_out;
    size_t span_idx;          /* current IDAT span being fed             */
    uint32_t span_pos;        /* bytes of it already consumed            */
-   size_t inflate_alloc;     /* inflate_base's allocation (ring_size may
-                              * narrow to whole pass-7 lines within it) */
+   size_t inflate_alloc;     /* allocation includes any callback rows */
    size_t borrowed_end;      /* end of bound output, zero for owned history */
    size_t inflated_total;    /* monotone bytes produced by the stream   */
    size_t total_out;
@@ -382,6 +381,7 @@ struct rpng
    uint8_t        colour;
    uint8_t flags;
    bool supports_rgba;
+   bool raw_colour;      /* rpng_set_raw_colour */
    /* rpng_set_output: the caller's memory the image decodes into, and its
     * row stride in pixels; NULL to allocate the image as usual. */
    uint32_t *out_dst;
@@ -390,18 +390,12 @@ struct rpng
     * (10-bit) instead of narrowing to 8-bit ARGB, so HDR PNGs can reach a
     * 10-bit display path. Ignored for 8-bit sources. */
    bool want_10bit;
-   /* rpng_set_rows: where the rows go (NULL once declined or done), and
-    * the four rows they are made in - two halves, a step's row or pair
-    * of rows in one while the row before, which direct unfiltering
-    * reads as its prev, lies in the other - with the row reported next
-    * and the half being written */
+   /* A row or pair for callbacks. Only direct RGBA needs a second
+    * pair to keep the previous predictor alive across steps. */
    const struct rpng_out_rows *rows;
    uint32_t *rows_buf;
-   size_t    rows_buf_w;
    unsigned  rows_next;
    unsigned  rows_half;
-   uint32_t *rows_even;   /* an Adam7 image's even rows (process->half);
-                           * process->half_bpp bytes a pixel when not 0 */
    /* Zeroed with the decoder. process points here during a decode. */
    struct rpng_process state;
    uint32_t palette[256];
@@ -3365,7 +3359,7 @@ static int rpng_reverse_filter_init(const struct png_ihdr *ihdr,
             if (pngp->ring_size < pngp->inflate_buf_size)
             {
                size_t line = (size_t)pass_pitch + 1;
-               pngp->ring_size = (pngp->inflate_alloc / line) * line;
+               pngp->ring_size = (pngp->ring_size / line) * line;
                pngp->flags    |= RPNG_PROCESS_FLAG_P7_RING;
             }
             pngp->flags |= RPNG_PROCESS_FLAG_ADAM7_PASS_INITIALIZED;
@@ -3799,23 +3793,16 @@ static void rpng_adam7_scatter(const struct png_ihdr *ihdr,
       switch (b)
       {
          case 1:
-            for (x = 0; x < n; x++, out += step)
-               out[0] = decoded[x];
+            for (x = 0; x < n; x++)
+               out[x * step] = decoded[x];
             break;
          case 2:
-            for (x = 0; x < n; x++, out += step, decoded += 2)
-            {
-               out[0] = decoded[0];
-               out[1] = decoded[1];
-            }
+            for (x = 0; x < n; x++, decoded += 2)
+               memcpy(out + x * step, decoded, 2);
             break;
          default:
-            for (x = 0; x < n; x++, out += step, decoded += 3)
-            {
-               out[0] = decoded[0];
-               out[1] = decoded[1];
-               out[2] = decoded[2];
-            }
+            for (x = 0; x < n; x++, decoded += 3)
+               memcpy(out + x * step, decoded, 3);
             break;
       }
    }
@@ -3832,6 +3819,12 @@ static void rpng_adam7_scatter(const struct png_ihdr *ihdr,
          return;
       }
 #endif
+      if (ihdr->color_type == PNG_IHDR_COLOR_PLT && ihdr->depth == 8)
+      {
+         for (x = 0; x < n; x++)
+            out[x * step] = pngp->palette[decoded[x]];
+         return;
+      }
       if (!pngp->rows_out)
       {
          rpng_scatter_single_row(ihdr, pngp, decoded, out, ps->stride_x);
@@ -4238,7 +4231,7 @@ static int rpng_reverse_filter_adam7_iterate(uint32_t **data_,
       pngp->flags |= RPNG_PROCESS_FLAG_P7_STARTED;
       if (pngp->half)
       {
-         /* Pass 7, rows: made in rpng_set_rows's four rows, handed out
+         /* Pass 7, rows: made in the callback pair, handed out
           * step by step, each after the even row above it */
          pngp->out_cursor = pngp->rows_out;
          pngp->out_stride = pngp->image_stride;
@@ -4575,16 +4568,16 @@ static void rpng_rows_even_out(rpng_t *rpng, unsigned r)
 {
    struct rpng_process *p = rpng->process;
    size_t    w   = rpng->ihdr.width;
-   uint32_t *row = rpng->rows_even + (size_t)r * w;
+   uint32_t *row;
    if (p->half_bpp)
    {
-      /* Its samples, made into pixels in the half of rpng_set_rows's
-       * four rows pass 7 is not writing: the one whose rows went out
-       * at the last flush */
-      row = rpng->rows_buf + (size_t)(rpng->rows_half ^ 1) * 2 * w;
+      /* The first two rows hold pass 7's pending odd pixels. */
+      row = rpng->rows_buf + 2 * w;
       rpng_reverse_filter_convert_line(row, &rpng->ihdr, p,
-            (const uint8_t*)rpng->rows_even + (size_t)r * w * p->half_bpp);
+            (const uint8_t*)p->half + (size_t)r * w * p->half_bpp);
    }
+   else
+      row = p->half + (size_t)r * w;
 #ifdef MSB_FIRST
    size_t x;
    for (x = 0; x < w; x++)
@@ -4605,7 +4598,7 @@ static void rpng_rows_flush_adam7(void *user)
    rpng_t *rpng           = (rpng_t*)user;
    struct rpng_process *p = rpng->process;
    size_t   w             = rpng->ihdr.width;
-   uint32_t *half         = rpng->rows_buf + (size_t)rpng->rows_half * 2 * w;
+   uint32_t *half         = rpng->rows_buf;
    unsigned r;
 
    if (p->h == rpng->rows_next)
@@ -4627,9 +4620,25 @@ static void rpng_rows_flush_adam7(void *user)
          rpng->rows->done(rpng->rows->user, 2 * r + 1, (const uint8_t*)row);
    }
    rpng->rows_next = p->h;
-   rpng->rows_half ^= 1;
-   p->out_cursor   = rpng->rows_buf + (size_t)rpng->rows_half * 2 * w;
-   p->rows_out     = p->out_cursor;
+   p->out_cursor = rpng->rows_buf;
+}
+
+/* Keep callback storage outside the active ring, including when
+ * pass 7 rounds the ring down to a whole number of scanlines. */
+static bool rpng_alloc_ring(struct rpng_process *p, size_t extra)
+{
+   size_t size;
+   uint8_t *buf;
+   if (extra > SIZE_MAX - p->ring_size)
+      return false;
+   size = p->ring_size + extra;
+   buf  = (uint8_t*)rpng_pool_take(p->pool, RPNG_POOL_RING, size);
+   if (!buf && !(buf = (uint8_t*)malloc(size)))
+      return false;
+   p->inflate_alloc = size;
+   p->inflate_base  = buf;
+   p->inflate_buf   = buf;
+   return true;
 }
 
 static int rpng_load_image_argb_process_output_init(
@@ -4639,7 +4648,7 @@ static int rpng_load_image_argb_process_output_init(
    size_t rows_w                = rpng->ihdr.width;
    size_t pad = 0;
 
-   if (!process->inflate_base)
+   if (!rpng->rows && !process->inflate_base)
    {
       if (rpng->ihdr.color_type == PNG_IHDR_COLOR_GRAY_ALPHA
             || (rpng->ihdr.color_type == PNG_IHDR_COLOR_GRAY && rpng->ihdr.depth == 16))
@@ -4653,57 +4662,55 @@ static int rpng_load_image_argb_process_output_init(
       }
    }
 
-   /* rpng_set_rows: an 8-bit-output image whose size the caller takes
-    * goes out a row at a time, made in four rows of rpng's (an Adam7
-    * one's odd rows; its even rows, which its first six passes build
-    * up, are kept until then); anything else is made as without the
-    * call */
-   if (rpng->rows)
-   {
-      if (     rpng->out_dst
+   if (rpng->rows && (rpng->out_dst
             || (rpng->want_10bit && rpng->ihdr.depth == 16)
-            || (     rpng->rows->size
-                 && !rpng->rows->size(rpng->rows->user,
-                    rpng->ihdr.width, rpng->ihdr.height)))
-         rpng->rows = NULL;
-      else if (rpng->rows_buf_w < rows_w)
-      {
-         uint32_t *buf = (uint32_t*)malloc(4 * rows_w * sizeof(uint32_t));
-         if (!buf)
-            return -1;
-         free(rpng->rows_buf);
-         rpng->rows_buf   = buf;
-         rpng->rows_buf_w = rows_w;
-      }
+            || (rpng->rows->size && !rpng->rows->size(rpng->rows->user,
+                  rpng->ihdr.width, rpng->ihdr.height))))
+   {
+      rpng->rows = NULL;
+      if (!rpng_alloc_ring(process, 0))
+         return -1;
    }
 
-   if (rpng->rows && rpng->ihdr.interlace)
-   {
-      size_t n = (size_t)rpng->ihdr.width
-               * (((size_t)rpng->ihdr.height + 1) / 2);
-      /* Under four bytes a pixel the even rows are kept as samples:
-       * an RGB8 image's in three quarters of the pixels' room, a grey
-       * or palette one's in a quarter */
-      unsigned ch = rpng->ihdr.color_type == PNG_IHDR_COLOR_RGB  ? 3
-                  : rpng->ihdr.color_type == PNG_IHDR_COLOR_RGBA ? 4
-                  : rpng->ihdr.color_type == PNG_IHDR_COLOR_GRAY_ALPHA ? 2
-                  : 1;
-      unsigned b  = rpng->ihdr.depth >= 8 ? ch * (rpng->ihdr.depth / 8) : 0;
-      process->half_bpp = b && b < 4 ? b : 0;
-      free(rpng->rows_even);
-      /* (the slack: a SIMD line conversion reads a little past a
-       * row's samples) */
-      if (!(rpng->rows_even = (uint32_t*)malloc(process->half_bpp
-                  ? n * process->half_bpp + 64
-                  : n * sizeof(uint32_t))))
-         return -1;
-      process->half     = rpng->rows_even;
-      process->rows_out = rpng->rows_buf;
-      process->p7_flush = rpng_rows_flush_adam7;
-      process->p7_user  = rpng;
-   }
    if (rpng->rows)
    {
+      size_t count = rpng_unfilter_direct(&rpng->ihdr, process) ? 4 : 2;
+      size_t even_bytes = 0;
+      size_t row_bytes;
+      if (rpng->ihdr.interlace)
+      {
+         size_t n = rows_w * (((size_t)rpng->ihdr.height + 1) / 2);
+         unsigned ch = rpng->ihdr.color_type == PNG_IHDR_COLOR_RGB ? 3
+                     : rpng->ihdr.color_type == PNG_IHDR_COLOR_RGBA ? 4
+                     : rpng->ihdr.color_type == PNG_IHDR_COLOR_GRAY_ALPHA ? 2 : 1;
+         unsigned b = ch * (rpng->ihdr.depth / 8);
+         /* Keep narrow even rows as samples. Convert them in a third
+          * row while the pair of odd rows waits for its callbacks. */
+         process->half_bpp = b && b < 4 ? b : 0;
+         if (process->half_bpp)
+            count++;
+         even_bytes = process->half_bpp ? n * process->half_bpp + 64
+                                        : n * sizeof(uint32_t);
+      }
+      if (rows_w > (SIZE_MAX - even_bytes) / sizeof(uint32_t) / count)
+         return -1;
+      row_bytes = count * rows_w * sizeof(uint32_t);
+      {
+         size_t pad_bytes = (4 - (process->ring_size & 3)) & 3;
+         size_t bytes = row_bytes + even_bytes;
+         if (bytes > SIZE_MAX - pad_bytes ||
+               !rpng_alloc_ring(process, bytes + pad_bytes))
+            return -1;
+         rpng->rows_buf = (uint32_t*)(process->inflate_base
+               + process->ring_size + pad_bytes);
+      }
+      if (rpng->ihdr.interlace)
+      {
+         process->half     = rpng->rows_buf + count * rows_w;
+         process->rows_out = rpng->rows_buf;
+         process->p7_flush = rpng_rows_flush_adam7;
+         process->p7_user  = rpng;
+      }
       *data           = NULL;
       rpng->rows_next = 0;
       rpng->rows_half = 0;
@@ -4862,7 +4869,6 @@ static bool rpng_ring_in_output(const rpng_t *rpng,
 static struct rpng_process *rpng_process_init(rpng_t *rpng,
       const image_cms_t *cms)
 {
-   uint8_t *inflate_buf            = NULL;
    size_t   largest_pass           = 0;
    struct rpng_process *process    = &rpng->state;
 
@@ -4961,17 +4967,10 @@ static struct rpng_process *rpng_process_init(rpng_t *rpng,
       goto error;
 
    process->pool = rpng->pool;
-   if (!rpng_ring_in_output(rpng, process))
-   {
-      if (   !(inflate_buf = (uint8_t*)rpng_pool_take(process->pool,
-                  RPNG_POOL_RING, process->ring_size))
-          && !(inflate_buf = (uint8_t*)malloc(process->ring_size)))
-         goto error;
-      process->inflate_alloc = process->ring_size;
-
-      process->inflate_buf  = inflate_buf;
-      process->inflate_base = inflate_buf;
-   }
+   /* Row sinks negotiate their storage in output_init. */
+   if (!rpng->rows && !rpng_ring_in_output(rpng, process)
+         && !rpng_alloc_ring(process, 0))
+      goto error;
    process->avail_in     = rpng->idat_buf.total;
    process->avail_out   = process->inflate_buf_size;
    process->span_idx    = 0;
@@ -5418,7 +5417,7 @@ bool rpng_iterate_image(rpng_t *rpng)
 }
 
 /* The rows the last step made, to rpng_set_rows's caller in byte
- * order, and the next step into the other half of the four rows */
+ * order. Direct unfiltering still needs its previous row. */
 static void rpng_rows_flush(rpng_t *rpng)
 {
    struct rpng_process *p = rpng->process;
@@ -5444,7 +5443,8 @@ static void rpng_rows_flush(rpng_t *rpng)
          rpng->rows->done(rpng->rows->user, y, (const uint8_t*)row);
    }
    rpng->rows_next = p->h;
-   rpng->rows_half ^= 1;
+   if (rpng_unfilter_direct(&rpng->ihdr, p))
+      rpng->rows_half ^= 1;
    p->out_cursor   = rpng->rows_buf + (size_t)rpng->rows_half * 2 * w;
 }
 
@@ -5602,8 +5602,8 @@ int rpng_process_image(rpng_t *rpng,
 
       /* The colour space once, on the palette (still ARGB here) where
        * there is one, else kept for the rows */
-      const image_cms_t *cms = rpng->cms_lent;
-      if (!cms && rpng->colour && !rpng->cms)
+      const image_cms_t *cms = rpng->raw_colour ? NULL : rpng->cms_lent;
+      if (!cms && rpng->colour && !rpng->raw_colour && !rpng->cms)
          cms = rpng->cms = rpng_cms_new(rpng);
       if (cms && (rpng->flags & RPNG_FLAG_HAS_PLTE))
       {
@@ -5672,8 +5672,7 @@ int rpng_process_image(rpng_t *rpng,
          if (ret != IMAGE_PROCESS_NEXT)
          {
             rpng->process->half = NULL;
-            free(rpng->rows_even);
-            rpng->rows_even = NULL;
+            rpng->rows_buf = NULL;
             rpng->rows      = NULL;  /* the image is done, or failed */
          }
       }
@@ -5897,8 +5896,6 @@ void rpng_free(rpng_t *rpng)
    if (!rpng)
       return;
 
-   free(rpng->rows_buf);
-   free(rpng->rows_even);
    image_cms_free(rpng->cms);
 
    if (rpng->idat_buf.v != &rpng->idat_buf.first)
@@ -6062,6 +6059,12 @@ void rpng_set_want_10bit(rpng_t *rpng, int want)
 {
    if (rpng)
       rpng->want_10bit = (want != 0);
+}
+
+void rpng_set_raw_colour(rpng_t *rpng, bool raw)
+{
+   if (rpng && !rpng->process)
+      rpng->raw_colour = raw;
 }
 
 bool rpng_is_10bit(const rpng_t *rpng)
