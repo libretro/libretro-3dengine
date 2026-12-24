@@ -1,52 +1,64 @@
-DEPS_DIR          := $(CORE_DIR)/deps
+LIBRETRO_COMM_DIR := $(CORE_DIR)/libretro-common
 
 INCFLAGS += -I$(CORE_DIR) \
-				-I$(CORE_DIR)/utils \
-				-I$(CORE_DIR)/helpers \
-				-I$(CORE_DIR)/include \
-				-I$(CORE_DIR)/libretro-common/include \
-				-I$(DEPS_DIR)/zlib
+            -I$(CORE_DIR)/include \
+            -I$(LIBRETRO_COMM_DIR)/include
 
-SOURCES_CXX  := $(CORE_DIR)/engine/mesh.cpp \
-					 $(CORE_DIR)/engine/texture.cpp \
-					 $(CORE_DIR)/engine/object.cpp \
-					 $(CORE_DIR)/engine/shader.cpp \
-					 $(CORE_DIR)/helpers/collision_detection.cpp \
-					 $(CORE_DIR)/program/instancingviewer.cpp \
-					 $(CORE_DIR)/program/modelviewer.cpp \
-					 $(CORE_DIR)/libretro.cpp
-SOURCES_C    := $(CORE_DIR)/utils/rpng.c \
-					 $(CORE_DIR)/utils/picojpeg.c \
-					 $(CORE_DIR)/helpers/location_math.c \
-					 $(CORE_DIR)/utils/picojpeg-util.c
-SOURCES_C    += $(CORE_DIR)/libretro-common/glsym/rglgen.c
+SOURCES_C := $(CORE_DIR)/libretro.c \
+             $(CORE_DIR)/engine/gl_common.c \
+             $(CORE_DIR)/engine/gl_renderer.c \
+             $(CORE_DIR)/engine/math3d.c \
+             $(CORE_DIR)/engine/obj.c \
+             $(CORE_DIR)/engine/renderer.c \
+             $(CORE_DIR)/engine/texture.c \
+             $(CORE_DIR)/helpers/collision_detection.c \
+             $(CORE_DIR)/helpers/location_math.c \
+             $(CORE_DIR)/program/input.c \
+             $(CORE_DIR)/program/instancingviewer.c \
+             $(CORE_DIR)/program/modelviewer.c
+
+SOURCES_C += $(LIBRETRO_COMM_DIR)/glsym/rglgen.c
 ifeq ($(GLES),1)
-SOURCES_C    += $(CORE_DIR)/libretro-common/glsym/glsym_es2.c
+SOURCES_C += $(LIBRETRO_COMM_DIR)/glsym/glsym_es2.c
 else
-SOURCES_C    += $(CORE_DIR)/libretro-common/glsym/glsym_gl.c
+SOURCES_C += $(LIBRETRO_COMM_DIR)/glsym/glsym_gl.c
 endif
 
 ifeq ($(HAVE_VULKAN),1)
-SOURCES_C    += $(CORE_DIR)/libretro-common/vulkan/vulkan_symbol_wrapper.c
-SOURCES_CXX  += $(CORE_DIR)/engine/vk_renderer.cpp
+COREDEFINES += -DHAVE_VULKAN
+SOURCES_C   += $(CORE_DIR)/engine/vk_renderer.c \
+               $(LIBRETRO_COMM_DIR)/vulkan/vulkan_symbol_wrapper.c
 endif
+
+# The image formats a material's or cube's texture can be in
+COREDEFINES += -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RTGA -DHAVE_RDDS
 
 ifneq ($(STATIC_LINKING), 1)
-#include zlib
-SOURCES_C += $(DEPS_DIR)/zlib/adler32.c \
-				 $(DEPS_DIR)/zlib/compress.c \
-				 $(DEPS_DIR)/zlib/crc32.c \
-				 $(DEPS_DIR)/zlib/deflate.c \
-				 $(DEPS_DIR)/zlib/gzclose.c \
-				 $(DEPS_DIR)/zlib/gzlib.c \
-				 $(DEPS_DIR)/zlib/gzread.c \
-				 $(DEPS_DIR)/zlib/gzwrite.c \
-				 $(DEPS_DIR)/zlib/inffast.c \
-				 $(DEPS_DIR)/zlib/inflate.c \
-				 $(DEPS_DIR)/zlib/inftrees.c \
-				 $(DEPS_DIR)/zlib/trees.c \
-				 $(DEPS_DIR)/zlib/uncompr.c \
-				 $(DEPS_DIR)/zlib/zutil.c
+SOURCES_C += $(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
+             $(LIBRETRO_COMM_DIR)/compat/fopen_utf8.c \
+             $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
+             $(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
+             $(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c \
+             $(LIBRETRO_COMM_DIR)/features/features_cpu.c \
+             $(LIBRETRO_COMM_DIR)/file/file_path.c \
+             $(LIBRETRO_COMM_DIR)/file/file_path_io.c \
+             $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
+             $(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+             $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
+             $(LIBRETRO_COMM_DIR)/formats/dds/rdds.c \
+             $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
+             $(LIBRETRO_COMM_DIR)/formats/jpeg/rjpeg.c \
+             $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+             $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
+             $(LIBRETRO_COMM_DIR)/formats/tga/rtga.c \
+             $(LIBRETRO_COMM_DIR)/memmap/memmap.c \
+             $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
+             $(LIBRETRO_COMM_DIR)/streams/file_stream.c \
+             $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
+             $(LIBRETRO_COMM_DIR)/streams/trans_stream.c \
+             $(LIBRETRO_COMM_DIR)/streams/trans_stream_deflate.c \
+             $(LIBRETRO_COMM_DIR)/streams/trans_stream_pipe.c \
+             $(LIBRETRO_COMM_DIR)/string/rstrtod.c \
+             $(LIBRETRO_COMM_DIR)/time/rtime.c \
+             $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 endif
-
-SOURCES_CXX  += $(CORE_DIR)/utils/rtga.cpp

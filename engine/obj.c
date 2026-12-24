@@ -1,0 +1,547 @@
+/*
+ *  Libretro 3DEngine
+ *  Copyright (C) 2013-2014 - Hans-Kristian Arntzen
+ *  Copyright (C) 2013-2014 - Daniel De Matteis
+ *
+ *  Libretro 3DEngine is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  Libretro 3DEngine is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with Libretro 3DEngine.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "obj.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <retro_miscellaneous.h>
+#include <string/rstrtod.h>
+#include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
+
+struct obj_slice
+{
+   const char *ptr;
+   size_t len;
+};
+
+struct obj_named_material
+{
+   struct obj_slice name;
+   struct obj_material material;
+};
+
+struct obj_file
+{
+   data_transfer_t *data;
+   const char *text;
+   size_t len;
+   struct obj_named_material *materials;
+   unsigned num_materials;
+   char path[PATH_MAX_LENGTH];
+};
+
+/* ---- text ----------------------------------------------------------- */
+
+static bool obj_is_blank(char c)
+{
+   return c == ' ' || c == '\t' || c == '\r';
+}
+
+/* The next line that is not blank, without the space around it. */
+static bool obj_next_line(const char **pos, const char *end,
+      struct obj_slice *line)
+{
+   while (*pos < end)
+   {
+      const char *ptr = *pos;
+      const char *eol = (const char*)memchr(ptr, '\n', end - ptr);
+
+      if (!eol)
+         eol = end;
+      *pos = eol < end ? eol + 1 : end;
+
+      while (ptr < eol && obj_is_blank(*ptr))
+         ptr++;
+      while (eol > ptr && obj_is_blank(eol[-1]))
+         eol--;
+      if (eol > ptr)
+      {
+         line->ptr = ptr;
+         line->len = eol - ptr;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Splits a line at its first space: the keyword is returned, the rest
+ * stays in line. */
+static struct obj_slice obj_keyword(struct obj_slice *line)
+{
+   struct obj_slice key;
+   const char *space = (const char*)memchr(line->ptr, ' ', line->len);
+
+   key.ptr = line->ptr;
+   if (space)
+   {
+      key.len    = space - line->ptr;
+      line->ptr += key.len + 1;
+      line->len -= key.len + 1;
+   }
+   else
+   {
+      key.len    = line->len;
+      line->ptr += line->len;
+      line->len  = 0;
+   }
+   return key;
+}
+
+static bool obj_token(struct obj_slice *line, struct obj_slice *token)
+{
+   const char *space;
+
+   while (line->len && *line->ptr == ' ')
+   {
+      line->ptr++;
+      line->len--;
+   }
+   if (!line->len)
+      return false;
+
+   space      = (const char*)memchr(line->ptr, ' ', line->len);
+   token->ptr = line->ptr;
+   token->len = space ? (size_t)(space - line->ptr) : line->len;
+   line->ptr += token->len;
+   line->len -= token->len;
+   return true;
+}
+
+static bool obj_slice_is(const struct obj_slice *s, const char *str)
+{
+   size_t len = strlen(str);
+   return s->len == len && !memcmp(s->ptr, str, len);
+}
+
+static bool obj_slice_eq(const struct obj_slice *a, const struct obj_slice *b)
+{
+   return a->len == b->len && !memcmp(a->ptr, b->ptr, a->len);
+}
+
+/* All of them or none: a short line reads as zeroes. */
+static void obj_floats(struct obj_slice line, float *out, unsigned count)
+{
+   unsigned i;
+   struct obj_slice token;
+
+   for (i = 0; i < count; i++)
+   {
+      if (!obj_token(&line, &token))
+      {
+         memset(out, 0, count * sizeof(*out));
+         return;
+      }
+      out[i] = rstrtof_len(token.ptr, token.len, NULL);
+   }
+}
+
+static long obj_int(const char **pos, const char *end)
+{
+   long val        = 0;
+   bool neg        = false;
+   const char *ptr = *pos;
+
+   if (ptr < end && (*ptr == '-' || *ptr == '+'))
+      neg = *ptr++ == '-';
+   for (; ptr < end && *ptr >= '0' && *ptr <= '9'; ptr++)
+      if (val < 100000000)
+         val = val * 10 + (*ptr - '0');
+
+   *pos = ptr;
+   return neg ? -val : val;
+}
+
+/* ---- files ---------------------------------------------------------- */
+
+/* dir's directory, a slash and name. */
+static bool obj_join_path(char *s, size_t len, const char *dir,
+      const char *name, size_t name_len, const char *suffix)
+{
+   size_t i;
+   size_t suffix_len = strlen(suffix);
+   size_t dir_len    = 0;
+
+   for (i = 0; dir[i]; i++)
+      if (dir[i] == '/' || dir[i] == '\\')
+         dir_len = i + 1;
+
+   if (dir_len + name_len + suffix_len + 1 > len)
+      return false;
+   memcpy(s, dir, dir_len);
+   memcpy(s + dir_len, name, name_len);
+   memcpy(s + dir_len + name_len, suffix, suffix_len + 1);
+   return true;
+}
+
+static bool obj_file_open(struct obj_file *file)
+{
+   if (!(file->data = data_transfer_open_prefix(file->path, 0)))
+      return false;
+   data_transfer_iterate(file->data, 0);
+   if (!data_transfer_complete(file->data))
+   {
+      data_transfer_free(file->data);
+      file->data = NULL;
+      return false;
+   }
+   file->text = (const char*)data_transfer_ptr(file->data, &file->len);
+   if (!file->text)
+      file->len = 0;
+   return true;
+}
+
+bool obj_texture_path(const struct obj_texture *tex, char *s, size_t len)
+{
+   return obj_join_path(s, len, tex->dir, tex->name, tex->name_len,
+         tex->suffix);
+}
+
+/* ---- materials ------------------------------------------------------ */
+
+static void obj_material_init(struct obj_material *mat)
+{
+   memset(mat, 0, sizeof(*mat));
+   mat->specular_power = 60.0f;
+   mat->alpha_mod      = 1.0f;
+   mat->diffuse_map    = -1;
+   mat->ambient_map    = -1;
+}
+
+static int obj_add_texture(struct obj_scene *scene, const char *dir,
+      const struct obj_slice *name, const char *suffix)
+{
+   unsigned i;
+   struct obj_texture *tex;
+
+   if (!name->len)
+      return -1;
+
+   for (i = 0; i < scene->num_textures; i++)
+   {
+      tex = &scene->textures[i];
+      if (     tex->dir == dir
+            && tex->name_len == name->len
+            && !memcmp(tex->name, name->ptr, name->len)
+            && !strcmp(tex->suffix, suffix))
+         return (int)i;
+   }
+
+   if (scene->num_textures == scene->max_textures)
+   {
+      unsigned max = scene->max_textures ? scene->max_textures * 2 : 16;
+      tex          = (struct obj_texture*)
+         realloc(scene->textures, max * sizeof(*tex));
+      if (!tex)
+         return -1;
+      scene->textures     = tex;
+      scene->max_textures = max;
+   }
+
+   tex           = &scene->textures[scene->num_textures];
+   tex->dir      = dir;
+   tex->name     = name->ptr;
+   tex->name_len = name->len;
+   tex->suffix   = suffix;
+   tex->used     = false;
+   return (int)scene->num_textures++;
+}
+
+static void obj_parse_mtl(struct obj_scene *scene, struct obj_file *file)
+{
+   struct obj_slice line;
+   unsigned count           = 0;
+   struct obj_material *mat = NULL;
+   const char *pos          = file->text;
+   const char *end          = file->text + file->len;
+
+   while (obj_next_line(&pos, end, &line))
+   {
+      struct obj_slice key = obj_keyword(&line);
+      if (obj_slice_is(&key, "newmtl"))
+         count++;
+   }
+
+   if (!count || !(file->materials = (struct obj_named_material*)
+            malloc(count * sizeof(*file->materials))))
+      return;
+
+   pos = file->text;
+   while (obj_next_line(&pos, end, &line))
+   {
+      struct obj_slice key = obj_keyword(&line);
+
+      if (obj_slice_is(&key, "newmtl"))
+      {
+         struct obj_named_material *named =
+            &file->materials[file->num_materials++];
+         named->name = line;
+         mat         = &named->material;
+         obj_material_init(mat);
+      }
+      else if (!mat)
+         continue;
+      else if (obj_slice_is(&key, "Ka"))
+         obj_floats(line, mat->ambient, 3);
+      else if (obj_slice_is(&key, "Kd"))
+         obj_floats(line, mat->diffuse, 3);
+      else if (obj_slice_is(&key, "Ks"))
+         obj_floats(line, mat->specular, 3);
+      else if (obj_slice_is(&key, "Ns"))
+         obj_floats(line, &mat->specular_power, 1);
+      else if (obj_slice_is(&key, "d"))
+         obj_floats(line, &mat->alpha_mod, 1);
+      else if (obj_slice_is(&key, "Tr"))
+      {
+         obj_floats(line, &mat->alpha_mod, 1);
+         mat->alpha_mod = 1.0f - mat->alpha_mod;
+      }
+      else if (obj_slice_is(&key, "map_Kd"))
+         mat->diffuse_map = obj_add_texture(scene, file->path, &line, "");
+      else if (obj_slice_is(&key, "map_Ka"))
+         mat->ambient_map = obj_add_texture(scene, file->path, &line, "");
+   }
+}
+
+/* The last of that name in the last .mtl read. */
+static void obj_find_material(const struct obj_file *file,
+      const struct obj_slice *name, struct obj_material *mat)
+{
+   unsigned i;
+   for (i = file->num_materials; i > 0; i--)
+   {
+      if (obj_slice_eq(&file->materials[i - 1].name, name))
+      {
+         *mat = file->materials[i - 1].material;
+         return;
+      }
+   }
+   obj_material_init(mat);
+}
+
+/* ---- scene ---------------------------------------------------------- */
+
+bool obj_scene_open(struct obj_scene *scene, const char *path)
+{
+   const char *pos, *end;
+   struct obj_slice line, token;
+   struct obj_file first;
+   unsigned max_parts = 1;
+   unsigned max_files = 1;
+   size_t path_len    = strlen(path);
+
+   memset(scene, 0, sizeof(*scene));
+   memset(&first, 0, sizeof(first));
+
+   if (path_len >= sizeof(first.path))
+      return false;
+   memcpy(first.path, path, path_len + 1);
+   if (!obj_file_open(&first))
+      return false;
+
+   pos = first.text;
+   end = first.text + first.len;
+   while (obj_next_line(&pos, end, &line))
+   {
+      struct obj_slice key = obj_keyword(&line);
+      if (obj_slice_is(&key, "v"))
+         scene->num_positions++;
+      else if (obj_slice_is(&key, "vt"))
+         scene->num_texcoords++;
+      else if (obj_slice_is(&key, "vn"))
+         scene->num_normals++;
+      else if (obj_slice_is(&key, "f"))
+      {
+         unsigned i;
+         for (i = 0; i < 3 && obj_token(&line, &token); i++)
+            scene->max_vertices++;
+      }
+      else if (obj_slice_is(&key, "usemtl") || obj_slice_is(&key, "texture"))
+         max_parts++;
+      else if (obj_slice_is(&key, "mtllib"))
+         max_files++;
+   }
+
+   scene->parts = (struct obj_part*)calloc(max_parts, sizeof(*scene->parts));
+   scene->files = (struct obj_file*)calloc(max_files, sizeof(*scene->files));
+   /* Index 0, no vertex in the file's numbering, reads as zeroes. */
+   scene->arena = calloc(1, sizeof(float) *
+         (  ((size_t)scene->num_positions + 1) * 3
+          + ((size_t)scene->num_normals   + 1) * 3
+          + ((size_t)scene->num_texcoords + 1) * 2));
+
+   if (!scene->files)
+      data_transfer_free(first.data);
+   else
+   {
+      scene->files[0]  = first;
+      scene->num_files = 1;
+   }
+
+   if (!scene->parts || !scene->files || !scene->arena)
+   {
+      obj_scene_close(scene);
+      return false;
+   }
+   return true;
+}
+
+/* Negative counts back from the last one read. 0 if there is no such. */
+static size_t obj_index(const char **pos, const char *end, unsigned count)
+{
+   long index = obj_int(pos, end);
+   if (index < 0)
+      index += (long)count + 1;
+   return index > 0 && index <= (long)count ? (size_t)index : 0;
+}
+
+bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
+      obj_triangle_t triangle, void *userdata)
+{
+   struct obj_slice line, token;
+   struct obj_material material;
+   unsigned i;
+   struct obj_part *part       = NULL;
+   unsigned nv                 = 0;
+   unsigned nn                 = 0;
+   unsigned nt                 = 0;
+   vec3_t *positions           = (vec3_t*)scene->arena;
+   vec3_t *normals             = positions + scene->num_positions + 1;
+   float  *texcoords           = (float*)(normals + scene->num_normals + 1);
+   const struct obj_file *mtl  = NULL;
+   const struct obj_file *file = &scene->files[0];
+   const char *pos             = file->text;
+   const char *end             = file->text + file->len;
+
+   obj_material_init(&material);
+
+   while (obj_next_line(&pos, end, &line))
+   {
+      struct obj_slice key = obj_keyword(&line);
+
+      if (obj_slice_is(&key, "v"))
+         obj_floats(line, positions[++nv], 3);
+      else if (obj_slice_is(&key, "vn"))
+         obj_floats(line, normals[++nn], 3);
+      else if (obj_slice_is(&key, "vt"))
+         obj_floats(line, &texcoords[++nt * 2], 2);
+      else if (obj_slice_is(&key, "f"))
+      {
+         size_t corner[3];
+
+         for (i = 0; i < 3 && obj_token(&line, &token); i++)
+         {
+            struct obj_vertex vertex;
+            size_t normal      = 0;
+            size_t tex         = 0;
+            const char *ptr    = token.ptr;
+            const char *finish = token.ptr + token.len;
+
+            /* Vertex, Vertex/Texcoord, Vertex//Normal or
+             * Vertex/Texcoord/Normal */
+            corner[i] = obj_index(&ptr, finish, nv);
+            if (ptr < finish && *ptr == '/')
+            {
+               ptr++;
+               tex = obj_index(&ptr, finish, nt);
+               if (ptr < finish && *ptr == '/')
+               {
+                  ptr++;
+                  normal = obj_index(&ptr, finish, nn);
+               }
+            }
+
+            if (!part)
+            {
+               part           = &scene->parts[scene->num_parts++];
+               part->material = material;
+               part->first    = scene->num_vertices;
+            }
+
+            vec3_copy(vertex.vert, positions[corner[i]]);
+            vec3_copy(vertex.normal, normals[normal]);
+            vertex.tex[0] = texcoords[tex * 2 + 0];
+            vertex.tex[1] = texcoords[tex * 2 + 1];
+            memcpy(&dst[scene->num_vertices++], &vertex, sizeof(vertex));
+            part->count++;
+         }
+
+         if (triangle && i == 3)
+            triangle(userdata, positions[corner[0]],
+                  positions[corner[1]], positions[corner[2]]);
+      }
+      /* Not standard OBJ, but do it like this for simplicity ... */
+      else if (obj_slice_is(&key, "texture"))
+      {
+         part                 = NULL;
+         obj_material_init(&material);
+         material.diffuse_map = obj_add_texture(scene, file->path,
+               &line, ".png");
+         material.ambient_map = material.diffuse_map;
+      }
+      else if (obj_slice_is(&key, "usemtl"))
+      {
+         part = NULL;
+         if (mtl)
+            obj_find_material(mtl, &line, &material);
+         else
+            obj_material_init(&material);
+      }
+      else if (obj_slice_is(&key, "mtllib"))
+      {
+         struct obj_file *lib = &scene->files[scene->num_files];
+
+         mtl = NULL;
+         if (     obj_join_path(lib->path, sizeof(lib->path), file->path,
+                     line.ptr, line.len, "")
+               && obj_file_open(lib))
+         {
+            scene->num_files++;
+            obj_parse_mtl(scene, lib);
+            mtl = lib;
+         }
+      }
+   }
+
+   for (i = 0; i < scene->num_parts; i++)
+   {
+      const struct obj_material *mat = &scene->parts[i].material;
+      if (mat->diffuse_map >= 0)
+         scene->textures[mat->diffuse_map].used = true;
+      if (mat->ambient_map >= 0)
+         scene->textures[mat->ambient_map].used = true;
+   }
+
+   return scene->num_vertices > 0;
+}
+
+void obj_scene_close(struct obj_scene *scene)
+{
+   unsigned i;
+   for (i = 0; i < scene->num_files; i++)
+   {
+      data_transfer_free(scene->files[i].data);
+      free(scene->files[i].materials);
+   }
+   free(scene->files);
+   free(scene->parts);
+   free(scene->textures);
+   free(scene->arena);
+   memset(scene, 0, sizeof(*scene));
+}

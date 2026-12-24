@@ -1,0 +1,139 @@
+/*
+ *  Libretro 3DEngine
+ *  Copyright (C) 2013-2014 - Hans-Kristian Arntzen
+ *  Copyright (C) 2013-2014 - Daniel De Matteis
+ *
+ *  Libretro 3DEngine is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  Libretro 3DEngine is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with Libretro 3DEngine.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef ENGINE_RENDERER_H__
+#define ENGINE_RENDERER_H__
+
+#include <libretro.h>
+#include <gfx/math/matrix_types.h>
+#include <gfx/math/vector_3.h>
+
+#include "obj.h"
+#include "texture.h"
+
+/* The mesh renderers behind the model viewer and scene walker: one per
+ * graphics API, all drawing the same picture. */
+
+/* The MODE of the mesh shaders. Every renderer builds all of them up
+ * front, so that switching compiles nothing. */
+enum render_mode
+{
+   RENDER_MODE_MODEL = 0,
+   RENDER_MODE_MODEL_DISCARD,
+   RENDER_MODE_SCENE,
+   RENDER_MODE_COUNT
+};
+
+struct render_pass
+{
+   math_matrix_4x4 proj;  /* OpenGL clip space, Y up */
+   math_matrix_4x4 view;
+   vec3_t eye_pos;
+   unsigned x;            /* viewport origin in pixels */
+   unsigned width;
+   unsigned height;
+};
+
+#define RENDER_MAX_PASSES 2
+
+struct render_frame
+{
+   math_matrix_4x4 model;
+   vec3_t light;          /* direction (model) or position (scene) */
+   vec3_t ambient;
+   enum render_mode mode;
+   unsigned width;
+   unsigned height;
+   unsigned num_passes;   /* 2: side by side stereo */
+   struct render_pass passes[RENDER_MAX_PASSES];
+};
+
+struct renderer
+{
+   const char *ident;
+
+   /* Right after SET_HW_RENDER was accepted. NULL if there is nothing to
+    * negotiate. */
+   bool (*negotiate)(retro_environment_t environ_cb);
+
+   /* From context_reset, and from context_destroy while the device is
+    * still there. destroy may be called without a successful init. */
+   bool (*init)(retro_environment_t environ_cb);
+   void (*destroy)(void);
+
+   /* A new scene, replacing the last one: scene_begin lends memory for
+    * the vertices, ideally the GPU's own, and scene_end takes the parsed
+    * scene, loads its textures and submits it all. scene_end is called
+    * whenever scene_begin succeeded, with NULL to abandon the scene. */
+   struct obj_vertex *(*scene_begin)(unsigned max_vertices);
+   bool (*scene_end)(const struct obj_scene *scene);
+
+   /* Draws and calls video_cb. False if there was nothing to show, and
+    * then it was not called. */
+   bool (*render)(const struct render_frame *frame,
+         retro_video_refresh_t video_cb);
+};
+
+extern const struct renderer renderer_gl;
+#ifdef HAVE_VULKAN
+extern const struct renderer renderer_vk;
+#endif
+
+/* ---- what the shaders are given -------------------------------------
+ * Laid out alike for std140 and HLSL cbuffers. */
+
+/* The vertex shader's, one per pass */
+struct render_transform
+{
+   math_matrix_4x4 model;
+   math_matrix_4x4 mvp;
+};
+
+/* The fragment shader's, one per pass */
+struct render_lighting
+{
+   float light[4];
+   float ambient[4];
+   float eye[4];
+};
+
+/* The fragment shader's, one per part and never changing */
+struct render_material
+{
+   float ambient[4];
+   float diffuse[4];
+   float specular[4];
+   float params[4];       /* x: specular power, y: alpha */
+};
+
+/* clip takes OpenGL clip space to the API's own, NULL for none. */
+void render_fill_transform(struct render_transform *out,
+      const struct render_frame *frame, const struct render_pass *pass,
+      const math_matrix_4x4 *clip);
+void render_fill_lighting(struct render_lighting *out,
+      const struct render_frame *frame, const struct render_pass *pass);
+void render_fill_material(struct render_material *out,
+      const struct obj_material *material);
+
+/* The textures a part samples: its diffuse map, and its ambient map or
+ * failing that the diffuse one. An index into the scene's textures,
+ * those that loaded marked in loaded, or num_textures for plain white. */
+void render_pick_textures(const struct obj_scene *scene,
+      const struct obj_part *part, const bool *loaded,
+      unsigned *diffuse, unsigned *ambient);
+
+#endif

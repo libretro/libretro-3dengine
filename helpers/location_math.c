@@ -15,7 +15,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Very rudimentary stuff for now
+/* Very rudimentary stuff for now */
 #include <math.h>
 #include <float.h>
 #include <boolean.h>
