@@ -25,6 +25,7 @@ A model's textures can be PNG, JPEG, TGA or DDS files. Faces can have any number
 | Direct3D 9 | HLSL, compiled when the core starts |
 | Direct3D 11 | DXBC, precompiled |
 | Direct3D 12 | DXIL, precompiled |
+| deko3d (Nintendo Switch) | DKSH, precompiled |
 
 All content works with all of them. The image viewer's cubes are drawn as instances of one cube. An OpenGL driver without instancing (before OpenGL 3.3 or OpenGL ES 3, and without the extensions for it) draws the same from a buffer with every cube in it, which for the largest grid is 2.4 GB instead of 25 MB.
 
@@ -89,7 +90,7 @@ cd libretro-3dengine
 make
 ```
 
-This makes `3dengine_libretro.so`, `.dll` or `.dylib`.
+This makes `3dengine_libretro.so`, `.dll` or `.dylib`, or for the Nintendo Switch the static library `3dengine_libretro_libnx.a`.
 
 | Target | Command | Graphics APIs |
 | --- | --- | --- |
@@ -98,18 +99,21 @@ This makes `3dengine_libretro.so`, `.dll` or `.dylib`.
 | Windows (MinGW) | `make` | OpenGL, Vulkan, Direct3D 9, 11 and 12 |
 | macOS | `make` | OpenGL |
 | Android | `ndk-build` | OpenGL ES 2, Vulkan |
+| Nintendo Switch | `make platform=libnx` | OpenGL, deko3d |
 
 The Makefile also has targets for iOS, tvOS, webOS, Emscripten, Switch 2 and older versions of MSVC.
+
+The Nintendo Switch build needs devkitPro's `switch-dev` and `switch-mesa` packages, and a RetroArch built with `HAVE_DEKO3D=1`, which has the deko3d library. For a RetroArch without it, build the core with `HAVE_DEKO3D=0`.
 
 Options for `make`:
 
 - `DEBUG=1` builds without optimization and with debug information.
 - `C89_BUILD=1` builds as strict C89 and makes any deviation from it an error. Use it before sending a change.
-- `HAVE_VULKAN`, `HAVE_D3D9`, `HAVE_D3D11` and `HAVE_D3D12` turn a renderer on with `1` or off with `0`.
+- `HAVE_VULKAN`, `HAVE_D3D9`, `HAVE_D3D11`, `HAVE_D3D12` and `HAVE_DEKO3D` turn a renderer on with `1` or off with `0`.
 
 ### Shaders
 
-`engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11 and Direct3D 12, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh` and commit the result. It needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`; a normal build needs none of them. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
+`engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11, Direct3D 12 and deko3d, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh` and `tools/gen_dksh.sh` and commit the result. The first needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`, the second deko3d's `uam`; a normal build needs none of them. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
 
 ## Finding your way around
 
@@ -126,7 +130,7 @@ Options for `make`:
 | `helpers/` | Collision detection and location math |
 | `libretro-common/` | Copied from RetroArch; make changes there first |
 
-For an example of a hardware-rendered core with threaded video in mind, start with `engine/renderer.h` and one of the renderers. Vertices and decoded images are written straight into memory the GPU can read, and on Vulkan and Direct3D the finished frame is handed to the frontend without a copy where its interface allows it.
+For an example of a hardware-rendered core with threaded video in mind, start with `engine/renderer.h` and one of the renderers. Vertices and decoded images are written straight into memory the GPU can read, and on Vulkan, Direct3D and deko3d the finished frame is handed to the frontend without a copy where its interface allows it.
 
 ## License
 

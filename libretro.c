@@ -82,6 +82,9 @@ static const struct hw_context hw_contexts[] = {
 #ifdef HAVE_D3D9
    { RETRO_HW_CONTEXT_D3D9, &renderer_d3d9 },
 #endif
+#ifdef HAVE_DEKO3D
+   { RETRO_HW_CONTEXT_DEKO3D, &renderer_deko3d },
+#endif
 };
 
 const struct renderer *active_renderer;
@@ -627,6 +630,11 @@ static bool try_hw_context(const struct hw_context *context)
       hw_render.depth              = true;
       hw_render.bottom_left_origin = true;
    }
+#if defined(HAVE_DEKO3D) && !defined(__SWITCH2__)
+   /* Where the frontend's device has it, see libretro_deko3d.h */
+   if (context->renderer == &renderer_deko3d)
+      hw_render.bottom_left_origin = true;
+#endif
 
    if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render))
       return false;

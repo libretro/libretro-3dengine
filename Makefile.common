@@ -45,6 +45,14 @@ COREDEFINES += -DHAVE_D3D12
 SOURCES_C   += $(CORE_DIR)/engine/d3d12_renderer.c
 endif
 
+ifeq ($(HAVE_DEKO3D),1)
+COREDEFINES += -DHAVE_DEKO3D
+SOURCES_C   += $(CORE_DIR)/engine/deko3d_renderer.c
+ifneq ($(STATIC_LINKING), 1)
+SOURCES_C   += $(LIBRETRO_COMM_DIR)/memmap/memalign.c
+endif
+endif
+
 # The image formats a material's or cube's texture can be in
 COREDEFINES += -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RTGA -DHAVE_RDDS
 

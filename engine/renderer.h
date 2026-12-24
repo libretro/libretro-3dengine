@@ -110,6 +110,9 @@ extern const struct renderer renderer_d3d11;
 #ifdef HAVE_D3D12
 extern const struct renderer renderer_d3d12;
 #endif
+#ifdef HAVE_DEKO3D
+extern const struct renderer renderer_deko3d;
+#endif
 
 /* ---- what the shaders are given -------------------------------------
  * Laid out alike for std140 and HLSL cbuffers. */
