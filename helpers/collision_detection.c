@@ -86,7 +86,7 @@ static float coll_solve(float A, float B, float C)
    if (d < 0.0f)
       return COLL_NO_HIT;
 
-   d_sqrt = sqrtf(d);
+   d_sqrt = (float)sqrt(d);
    sol0   = (-B + d_sqrt) / (2.0f * A);
    sol1   = (-B - d_sqrt) / (2.0f * A);
 

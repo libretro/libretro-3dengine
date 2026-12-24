@@ -17,7 +17,10 @@
 
 #include "math3d.h"
 
+#include <math.h>
 #include <string.h>
+
+/* sqrtf() and the like are C99, and rounding the double gives the same. */
 
 #define M3D_RADIANS(deg) ((deg) * (3.1415926535897932384626433832795f / 180.0f))
 
@@ -30,7 +33,7 @@ void m3d_set(vec3_t out, float x, float y, float z)
 
 void m3d_normalize(vec3_t v)
 {
-   float inv = 1.0f / sqrtf(vec3_dot(v, v));
+   float inv = 1.0f / (float)sqrt(vec3_dot(v, v));
    vec3_scale(v, inv);
 }
 
@@ -58,14 +61,20 @@ void m3d_scaling(math_matrix_4x4 *out, float x, float y, float z)
 void m3d_rotation_x(math_matrix_4x4 *out, float degrees)
 {
    float a = M3D_RADIANS(degrees);
-   matrix_4x4_rotate_x(*out, a);
+   float c = (float)cos(a);
+   float s = (float)sin(a);
+   matrix_4x4_identity(*out);
+   MAT_ELEM_4X4(*out, 1, 1) = c;
+   MAT_ELEM_4X4(*out, 2, 1) = s;
+   MAT_ELEM_4X4(*out, 1, 2) = -s;
+   MAT_ELEM_4X4(*out, 2, 2) = c;
 }
 
 void m3d_rotation_y(math_matrix_4x4 *out, float degrees)
 {
    float a = M3D_RADIANS(degrees);
-   float c = cosf(a);
-   float s = sinf(a);
+   float c = (float)cos(a);
+   float s = (float)sin(a);
    matrix_4x4_identity(*out);
    MAT_ELEM_4X4(*out, 0, 0) = c;
    MAT_ELEM_4X4(*out, 2, 0) = -s;
@@ -89,7 +98,7 @@ void m3d_frustum(math_matrix_4x4 *out, float left, float right,
 void m3d_perspective(math_matrix_4x4 *out, float fovy, float aspect,
       float znear, float zfar)
 {
-   float range = tanf(M3D_RADIANS(fovy) / 2.0f) * znear;
+   float range = (float)tan(M3D_RADIANS(fovy) / 2.0f) * znear;
    m3d_frustum(out, -range * aspect, range * aspect, -range, range,
          znear, zfar);
 }

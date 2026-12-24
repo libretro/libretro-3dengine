@@ -73,6 +73,15 @@ static const struct hw_context hw_contexts[] = {
 #ifdef HAVE_VULKAN
    { RETRO_HW_CONTEXT_VULKAN, &renderer_vk },
 #endif
+#ifdef HAVE_D3D12
+   { RETRO_HW_CONTEXT_D3D12, &renderer_d3d12 },
+#endif
+#ifdef HAVE_D3D11
+   { RETRO_HW_CONTEXT_D3D11, &renderer_d3d11 },
+#endif
+#ifdef HAVE_D3D9
+   { RETRO_HW_CONTEXT_D3D9, &renderer_d3d9 },
+#endif
 };
 
 const struct renderer *active_renderer;

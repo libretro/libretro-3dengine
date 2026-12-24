@@ -92,6 +92,15 @@ extern const struct renderer renderer_gl;
 #ifdef HAVE_VULKAN
 extern const struct renderer renderer_vk;
 #endif
+#ifdef HAVE_D3D9
+extern const struct renderer renderer_d3d9;
+#endif
+#ifdef HAVE_D3D11
+extern const struct renderer renderer_d3d11;
+#endif
+#ifdef HAVE_D3D12
+extern const struct renderer renderer_d3d12;
+#endif
 
 /* ---- what the shaders are given -------------------------------------
  * Laid out alike for std140 and HLSL cbuffers. */

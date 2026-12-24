@@ -253,6 +253,10 @@ else
    TARGET := $(TARGET_NAME)_libretro.dll
    SHARED := -shared -static-libgcc -s -Wl,--version-script=link.T -Wl,--no-undefined
    GL_LIB := -L. -lopengl32
+   HAVE_VULKAN := 1
+   HAVE_D3D9 := 1
+   HAVE_D3D11 := 1
+   HAVE_D3D12 := 1
 endif
 
 ifeq ($(DEBUG), 1)

@@ -48,7 +48,7 @@ static INLINE void vr_eye_pose_matrix(math_matrix_4x4 *m,
    float y   = e->orientation[1];
    float z   = e->orientation[2];
    float w   = e->orientation[3];
-   float len = sqrtf(x * x + y * y + z * z + w * w);
+   float len = (float)sqrt(x * x + y * y + z * z + w * w);
 
    if (len > 0.0f)
    {
@@ -102,7 +102,7 @@ static INLINE void vr_head_forward_xz(vec3_t out,
       out[2] -= MAT_ELEM_4X4(m, 2, 2);
    }
 
-   if (vec3_length(out) < 0.001f) /* looking straight up/down */
+   if (vec3_dot(out, out) < 0.001f * 0.001f) /* looking straight up/down */
       m3d_set(out, 0.0f, 0.0f, -1.0f);
    else
       m3d_normalize(out);

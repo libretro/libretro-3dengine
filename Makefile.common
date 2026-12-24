@@ -30,6 +30,21 @@ SOURCES_C   += $(CORE_DIR)/engine/vk_renderer.c \
                $(LIBRETRO_COMM_DIR)/vulkan/vulkan_symbol_wrapper.c
 endif
 
+ifeq ($(HAVE_D3D9),1)
+COREDEFINES += -DHAVE_D3D9
+SOURCES_C   += $(CORE_DIR)/engine/d3d9_renderer.c
+endif
+
+ifeq ($(HAVE_D3D11),1)
+COREDEFINES += -DHAVE_D3D11
+SOURCES_C   += $(CORE_DIR)/engine/d3d11_renderer.c
+endif
+
+ifeq ($(HAVE_D3D12),1)
+COREDEFINES += -DHAVE_D3D12
+SOURCES_C   += $(CORE_DIR)/engine/d3d12_renderer.c
+endif
+
 # The image formats a material's or cube's texture can be in
 COREDEFINES += -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RTGA -DHAVE_RDDS
 
