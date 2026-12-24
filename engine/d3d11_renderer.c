@@ -750,7 +750,7 @@ static void d11_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i;
-   unsigned end = render_end_part(pass, d11.num_parts);
+   struct render_draw draw;
    D3D11_VIEWPORT viewport;
    math_matrix_4x4 clip;
    struct render_transform transform;
@@ -774,9 +774,9 @@ static void d11_draw_pass(const struct render_frame *frame,
          || !d11_buffer_write(d11.lighting, &lighting, sizeof(lighting)))
       return;
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, d11.num_parts, &draw); i++)
    {
-      const struct d11_part *part = &d11.parts[i];
+      const struct d11_part *part = &d11.parts[draw.part];
       if (bound[0] != part->maps[0] || bound[1] != part->maps[1])
       {
          bound[0] = part->maps[0];
@@ -785,8 +785,9 @@ static void d11_draw_pass(const struct render_frame *frame,
       }
       ID3D11DeviceContext_PSSetConstantBuffers(d11.ctx, 2, 1,
             &part->material);
-      ID3D11DeviceContext_DrawInstanced(d11.ctx, part->count,
-            part->num_instances, part->first, part->first_instance);
+      ID3D11DeviceContext_DrawInstanced(d11.ctx,
+            draw.count ? draw.count : part->count, part->num_instances,
+            part->first + draw.first, part->first_instance);
    }
 }
 

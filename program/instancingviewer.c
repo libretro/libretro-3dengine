@@ -15,6 +15,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,11 +33,18 @@
 #define CUBE_VERTS     36
 #define BACKDROP_VERTS 6
 
+/* The cubes are drawn in blocks, so that those out of sight need not be:
+ * no more than this many along an edge of the grid, or else of this many
+ * cubes along theirs */
+#define GRID_MAX_BLOCKS   8
+#define BLOCK_MIN_CUBES   8
+#define MAX_BLOCKS        (GRID_MAX_BLOCKS * GRID_MAX_BLOCKS * GRID_MAX_BLOCKS)
+
+/* Then come the blocks, x first and z last */
 enum
 {
    PART_BACKDROP = 0,
-   PART_CUBES,
-   PART_COUNT
+   PART_BLOCKS
 };
 
 /* The texture is seen the right way around from outside. */
@@ -72,6 +80,16 @@ static const struct obj_vertex cube_vertices[] = {
    { {  1, -1, -1 }, { 0, -1, 0 }, { 0, 0 } }
 };
 
+/* The three faces of a cube seen from its left or right (bit 0), from
+ * below or above (bit 1) and from before or behind it (bit 2) */
+#define CORNER_VERTS 18
+#define NUM_CORNERS  8
+
+/* What a block has instances of: a cube's faces for each corner it can be
+ * seen from, opposite ones next to each other as two make a whole cube */
+#define CUBE_CORNER(n)  (((n) & 1) ? 7 - (n) / 2 : (n) / 2)
+#define CORNER_SLOT(c)  ((c) > 3 ? (7 - (c)) * 2 + 1 : (c) * 2)
+
 /* In clip space, just before the far plane: a 16-bit depth buffer has to
  * tell it from what it is cleared to. */
 #define BACKDROP_DEPTH 0.9999f
@@ -97,6 +115,11 @@ static struct
    float camera_rot_x;
    float camera_rot_y;
 
+   unsigned blocks;     /* along an edge of the grid, 0 without cubes */
+   unsigned block_size; /* cubes along an edge of a block */
+   bool corners;        /* each block has the faces by corner */
+   struct render_draw draws[MAX_BLOCKS];
+
    bool ready;          /* there is a renderer */
    bool update;         /* the cubes changed */
    bool textured;       /* the renderer has the image */
@@ -121,30 +144,38 @@ static struct obj_vertex *cubes_put(struct obj_vertex *dst,
 /* Images come bottom row first, the camera's picture top row first. So
  * that both are upright on the cubes the world has Y down with an image
  * and up with the camera, which also turns around the front faces. */
-static struct obj_vertex *cubes_put_cube(struct obj_vertex *dst,
-      const vec3_t offset)
+static struct obj_vertex *cubes_put_face(struct obj_vertex *dst,
+      unsigned face, const vec3_t offset)
 {
    static const uint8_t corners[6] = { 0, 1, 2, 3, 2, 1 };
-   unsigned face, i;
+   unsigned i;
 
-   for (face = 0; face < 6; face++)
-      for (i = 0; i < 6; i++)
-      {
-         unsigned corner = corners[camera_enable ? 5 - i : i];
-         dst = cubes_put(dst, &cube_vertices[face * 4 + corner], offset);
-      }
+   for (i = 0; i < 6; i++)
+   {
+      unsigned corner = corners[camera_enable ? 5 - i : i];
+      dst = cubes_put(dst, &cube_vertices[face * 4 + corner], offset);
+   }
    return dst;
 }
 
-/* Straight into the buffer the GPU reads: one cube and where the
- * instances of it are, or else every cube. The instances begin with the
- * one at zero that everything drawn once is. */
-static void cubes_build(struct obj_vertex *dst, vec3_t *instances,
-      unsigned size, bool instanced)
+/* Where the first or last cube of a block is, along one axis */
+static float cubes_edge(unsigned axis, unsigned block, bool last)
+{
+   unsigned cube = (block + (last ? 1 : 0)) * cubes.block_size
+      - (last ? 1 : 0);
+   return cubes.stride * ((float)cube - (float)(cubes.size / 2))
+      - (axis == 2 ? 100.0f : 0.0f);
+}
+
+/* Straight into the buffer the GPU reads: a cube's faces for each corner
+ * and where the instances of it are, or else every cube. The instances
+ * begin with the one at zero that everything drawn once is. */
+static void cubes_build(struct obj_vertex *dst, vec3_t *instances)
 {
    static const vec3_t zero = { 0.0f, 0.0f, 0.0f };
-   unsigned x, y, z, i;
-   float half = (float)(size / 2);
+   unsigned block, i, face;
+   unsigned n      = cubes.block_size;
+   unsigned blocks = cubes.blocks * cubes.blocks * cubes.blocks;
 
    for (i = 0; i < BACKDROP_VERTS; i++)
    {
@@ -154,22 +185,133 @@ static void cubes_build(struct obj_vertex *dst, vec3_t *instances,
       dst = cubes_put(dst, &v, zero);
    }
    memcpy(instances++, zero, sizeof(zero));
-   if (instanced)
-      cubes_put_cube(dst, zero);
 
-   for (z = 0; z < size; z++)
-      for (y = 0; y < size; y++)
-         for (x = 0; x < size; x++)
+   if (cubes.corners)
+      for (i = 0; i < NUM_CORNERS; i++)
+      {
+         unsigned corner = CUBE_CORNER(i);
+         dst = cubes_put_face(dst, (corner & 1) ? 3 : 2, zero);
+         dst = cubes_put_face(dst, (corner & 2) ? 4 : 5, zero);
+         dst = cubes_put_face(dst, (corner & 4) ? 1 : 0, zero);
+      }
+
+   for (block = 0; block < blocks; block++)
+   {
+      vec3_t first;
+      first[0] = cubes_edge(0, block % cubes.blocks, false);
+      first[1] = cubes_edge(1, block / cubes.blocks % cubes.blocks, false);
+      first[2] = cubes_edge(2, block / cubes.blocks / cubes.blocks, false);
+
+      for (i = 0; i < n * n * n; i++)
+      {
+         vec3_t offset;
+         offset[0] = first[0] + cubes.stride * (float)(i % n);
+         offset[1] = first[1] + cubes.stride * (float)(i / n % n);
+         offset[2] = first[2] + cubes.stride * (float)(i / n / n);
+         if (cubes.corners)
+            memcpy(instances++, offset, sizeof(offset));
+         else
+            for (face = 0; face < 6; face++)
+               dst = cubes_put_face(dst, face, offset);
+      }
+   }
+}
+
+/* The blocks along an axis, those nearest to the eye first */
+static void cubes_sort_axis(unsigned axis, uint8_t *order)
+{
+   unsigned i;
+   unsigned next = 0;       /* on the far side of the eye, */
+   unsigned prev;           /* and the one after it on this side */
+   float eye     = cubes.player_pos[axis];
+
+   while (next + 1 < cubes.blocks && cubes_edge(axis, next, true) < eye)
+      next++;
+   prev = next;
+
+   for (i = 0; i < cubes.blocks; i++)
+   {
+      if (     next < cubes.blocks
+            && (!prev || cubes_edge(axis, next, false) - eye
+               <= eye - cubes_edge(axis, prev - 1, true)))
+         order[i] = (uint8_t)next++;
+      else
+         order[i] = (uint8_t)--prev;
+   }
+}
+
+/* The blocks to draw, the ones that can hide others first. How many there
+ * are is returned. */
+static unsigned cubes_pick_blocks(const struct render_pass *pass)
+{
+   uint8_t order[3][GRID_MAX_BLOCKS];
+   math_matrix_4x4 clip;
+   unsigned i, axis, plane;
+   unsigned count = 0;
+   unsigned total = cubes.blocks * cubes.blocks * cubes.blocks;
+
+   m3d_mul(&clip, &pass->proj, &pass->view);
+   for (axis = 0; axis < 3; axis++)
+      cubes_sort_axis(axis, order[axis]);
+
+   for (i = 0; i < total; i++)
+   {
+      unsigned at[3];
+      vec3_t center, half;
+      unsigned corner          = 0;
+      bool outside             = true;
+      struct render_draw *draw = &cubes.draws[count];
+
+      at[0] = order[0][i % cubes.blocks];
+      at[1] = order[1][i / cubes.blocks % cubes.blocks];
+      at[2] = order[2][i / cubes.blocks / cubes.blocks];
+
+      for (axis = 0; axis < 3; axis++)
+      {
+         float lo     = cubes_edge(axis, at[axis], false);
+         float hi     = cubes_edge(axis, at[axis], true);
+         center[axis] = (lo + hi) * 0.5f;
+         /* A little more than a cube's 1 is for rounding. */
+         half[axis]   = (hi - lo) * 0.5f + 1.01f;
+         if (cubes.player_pos[axis] > center[axis] + half[axis])
+            corner   |= 1 << axis;
+         else if (cubes.player_pos[axis] >= center[axis] - half[axis])
+            outside   = false;
+      }
+
+      /* All of it on the wrong side of one of the frustum's planes */
+      for (plane = 0; plane < 6; plane++)
+      {
+         float side     = (plane & 1) ? -1.0f : 1.0f;
+         float distance = MAT_ELEM_4X4(clip, 3, 3)
+            + side * MAT_ELEM_4X4(clip, plane / 2, 3);
+         for (axis = 0; axis < 3; axis++)
          {
-            vec3_t offset;
-            offset[0] = cubes.stride * ((float)x - half);
-            offset[1] = cubes.stride * ((float)y - half);
-            offset[2] = cubes.stride * ((float)z - half) - 100.0f;
-            if (instanced)
-               memcpy(instances++, offset, sizeof(offset));
-            else
-               dst = cubes_put_cube(dst, offset);
+            float normal = MAT_ELEM_4X4(clip, 3, axis)
+               + side * MAT_ELEM_4X4(clip, plane / 2, axis);
+            distance    += normal * center[axis]
+               + (float)fabs(normal) * half[axis];
          }
+         if (distance < 0.0f)
+            break;
+      }
+      if (plane < 6)
+         continue;
+
+      draw->part  = PART_BLOCKS + at[0]
+         + cubes.blocks * (at[1] + cubes.blocks * at[2]);
+      draw->first = 0;
+      draw->count = 0;
+      if (cubes.corners && outside)
+      {
+         draw->first = CORNER_SLOT(corner) * CORNER_VERTS;
+         draw->count = CORNER_VERTS;
+      }
+      else if (cubes.corners)
+         draw->count = CUBE_VERTS;
+      count++;
+   }
+   return count;
 }
 
 static bool cubes_load_size(unsigned size, bool instanced)
@@ -177,11 +319,22 @@ static bool cubes_load_size(unsigned size, bool instanced)
    unsigned i;
    struct obj_scene scene;
    struct obj_texture texture;
-   struct obj_part parts[PART_COUNT];
+   static struct obj_part parts[PART_BLOCKS + MAX_BLOCKS];
    struct obj_vertex *vertices;
+   unsigned blocks, block_cubes;
    unsigned count         = size * size * size;
-   unsigned num_vertices  = CUBE_VERTS * (instanced ? 1 : count);
+   unsigned num_vertices  = instanced
+      ? NUM_CORNERS * CORNER_VERTS : CUBE_VERTS * count;
    unsigned num_instances = 1 + (instanced ? count : 0);
+
+   cubes.block_size = size / GRID_MAX_BLOCKS;
+   if (cubes.block_size < BLOCK_MIN_CUBES)
+      cubes.block_size = size < BLOCK_MIN_CUBES ? size : BLOCK_MIN_CUBES;
+   cubes.blocks     = size ? size / cubes.block_size : 0;
+   cubes.corners    = instanced;
+   blocks           = cubes.blocks * cubes.blocks * cubes.blocks;
+   block_cubes      = cubes.block_size * cubes.block_size
+      * cubes.block_size;
 
    memset(&texture, 0, sizeof(texture));
    texture.dir      = "";
@@ -191,7 +344,7 @@ static bool cubes_load_size(unsigned size, bool instanced)
    texture.used     = true;
 
    memset(parts, 0, sizeof(parts));
-   for (i = 0; i < PART_COUNT; i++)
+   for (i = 0; i < PART_BLOCKS + blocks; i++)
    {
       parts[i].num_instances        = 1;
       parts[i].material.alpha_mod   = 1.0f;
@@ -201,17 +354,26 @@ static bool cubes_load_size(unsigned size, bool instanced)
    /* Not lit */
    m3d_set(parts[PART_BACKDROP].material.ambient, 1.0f, 1.0f, 1.0f);
    parts[PART_BACKDROP].count = BACKDROP_VERTS;
-   parts[PART_CUBES].first    = BACKDROP_VERTS;
-   parts[PART_CUBES].count    = num_vertices;
-   if (instanced)
+   for (i = 0; i < blocks; i++)
    {
-      parts[PART_CUBES].first_instance = 1;
-      parts[PART_CUBES].num_instances  = count;
+      struct obj_part *part = &parts[PART_BLOCKS + i];
+      part->first           = BACKDROP_VERTS;
+      part->count           = num_vertices;
+      if (instanced)
+      {
+         part->first_instance = 1 + i * block_cubes;
+         part->num_instances  = block_cubes;
+      }
+      else
+      {
+         part->count  = CUBE_VERTS * block_cubes;
+         part->first += i * part->count;
+      }
    }
 
    memset(&scene, 0, sizeof(scene));
    scene.parts        = parts;
-   scene.num_parts    = count ? PART_COUNT : PART_CUBES;
+   scene.num_parts    = PART_BLOCKS + blocks;
    scene.textures     = &texture;
    scene.num_textures = camera_enable ? 0 : 1;
    scene.num_vertices = BACKDROP_VERTS + num_vertices;
@@ -223,8 +385,7 @@ static bool cubes_load_size(unsigned size, bool instanced)
    if (!(vertices = active_renderer->scene_begin(scene.max_vertices,
                num_instances)))
       return false;
-   cubes_build(vertices, (vec3_t*)(vertices + scene.max_vertices), size,
-         instanced);
+   cubes_build(vertices, (vec3_t*)(vertices + scene.max_vertices));
    cubes.textured = active_renderer->scene_end(&scene);
    return cubes.textured;
 }
@@ -342,6 +503,7 @@ static void instancingviewer_update_variables(retro_environment_t environ_cb)
 static void instancingviewer_run(void)
 {
    static const vec3_t up = { 0.0f, 1.0f, 0.0f };
+   static const struct render_draw backdrop = { PART_BACKDROP, 0, 0 };
    unsigned i;
    vec3_t look, center;
    math_matrix_4x4 flip;
@@ -360,18 +522,18 @@ static void instancingviewer_run(void)
    frame.camera     = camera_enable;
    frame.width      = engine_width;
    frame.height     = engine_height;
-   frame.num_passes = PART_COUNT;
+   frame.num_passes = 2;
 
    /* The backdrop goes last, where no cube is. */
-   for (i = 0; i < PART_COUNT; i++)
+   for (i = 0; i < 2; i++)
    {
       struct render_pass *pass = &frame.passes[i];
       vec3_copy(pass->eye_pos, cubes.player_pos);
       pass->x          = 0;
       pass->width      = frame.width;
       pass->height     = frame.height;
-      pass->first_part = i ? PART_BACKDROP : PART_CUBES;
-      pass->num_parts  = 1;
+      pass->draws      = i ? &backdrop : cubes.draws;
+      pass->num_draws  = 1;
    }
 
    vec3_copy(center, cubes.player_pos);
@@ -384,6 +546,7 @@ static void instancingviewer_run(void)
       matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
       m3d_mul(&frame.passes[0].proj, &flip, &frame.passes[0].proj);
    }
+   frame.passes[0].num_draws = cubes_pick_blocks(&frame.passes[0]);
    matrix_4x4_identity(frame.passes[1].view);
    matrix_4x4_identity(frame.passes[1].proj);
 

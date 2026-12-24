@@ -707,35 +707,40 @@ static void d9_set_state(enum render_mode mode)
    IDirect3DDevice9_SetPixelShader(d9.dev, d9.frag[mode]);
 }
 
-static void d9_draw_instances(const struct d9_part *part)
+/* Between parts drawn once and parts with instances */
+static void d9_enable_instances(bool enable)
 {
-   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[1]);
-   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[1]);
-   IDirect3DDevice9_SetIndices(d9.dev, d9.indices);
+   if (!enable)
+   {
+      /* The frontend does not expect any of it. */
+      IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0, 1);
+      IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 1, 1);
+      IDirect3DDevice9_SetStreamSource(d9.dev, 1, NULL, 0, 0);
+   }
+   IDirect3DDevice9_SetIndices(d9.dev, enable ? d9.indices : NULL);
+   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[enable]);
+   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[enable]);
+}
+
+static void d9_draw_instances(const struct d9_part *part, UINT first,
+      UINT triangles)
+{
    IDirect3DDevice9_SetStreamSource(d9.dev, 1, d9.vertices, part->instances,
          sizeof(vec3_t));
    IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0,
          D3DSTREAMSOURCE_INDEXEDDATA | part->num_instances);
    IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 1,
          D3DSTREAMSOURCE_INSTANCEDATA | 1u);
-
    IDirect3DDevice9_DrawIndexedPrimitive(d9.dev, D3DPT_TRIANGLELIST,
-         part->first, 0, part->triangles * 3, 0, part->triangles);
-
-   /* The frontend does not expect any of it. */
-   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0, 1);
-   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 1, 1);
-   IDirect3DDevice9_SetStreamSource(d9.dev, 1, NULL, 0, 0);
-   IDirect3DDevice9_SetIndices(d9.dev, NULL);
-   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[0]);
-   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[0]);
+         first, 0, triangles * 3, 0, triangles);
 }
 
 static void d9_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i, j;
-   unsigned end = render_end_part(pass, d9.num_parts);
+   struct render_draw draw;
+   bool instanced = false;
    D3DVIEWPORT9 viewport;
    math_matrix_4x4 clip;
    struct render_transform transform;
@@ -763,9 +768,11 @@ static void d9_draw_pass(const struct render_frame *frame,
    IDirect3DDevice9_SetPixelShaderConstantF(d9.dev, 0,
          lighting.light, sizeof(lighting) / (4 * sizeof(float)));
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, d9.num_parts, &draw); i++)
    {
-      const struct d9_part *part = &d9.parts[i];
+      const struct d9_part *part = &d9.parts[draw.part];
+      UINT first     = part->first + draw.first;
+      UINT triangles = draw.count ? draw.count / 3 : part->triangles;
       for (j = 0; j < 2; j++)
       {
          if (bound[j] == part->maps[j])
@@ -777,12 +784,19 @@ static void d9_draw_pass(const struct render_frame *frame,
       IDirect3DDevice9_SetPixelShaderConstantF(d9.dev, 3,
             part->material.ambient,
             sizeof(part->material) / (4 * sizeof(float)));
-      if (part->instances)
-         d9_draw_instances(part);
-      else if (part->triangles)
+      if (instanced != (part->instances != 0))
+      {
+         instanced = !instanced;
+         d9_enable_instances(instanced);
+      }
+      if (instanced)
+         d9_draw_instances(part, first, triangles);
+      else if (triangles)
          IDirect3DDevice9_DrawPrimitive(d9.dev, D3DPT_TRIANGLELIST,
-               part->first, part->triangles);
+               first, triangles);
    }
+   if (instanced)
+      d9_enable_instances(false);
 }
 
 static bool d9_draw(struct d9_slot *slot, const struct render_frame *frame)

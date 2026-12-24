@@ -349,20 +349,37 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
    return true;
 }
 
+static void gl_enable_instances(bool enable)
+{
+   if (enable)
+   {
+      glEnableVertexAttribArray(3);
+      gl_divisor(3, 1);
+      return;
+   }
+   gl_divisor(3, 0);
+   glDisableVertexAttribArray(3);
+   /* Undefined after drawing from the array */
+   glVertexAttrib3f(3, 0.0f, 0.0f, 0.0f);
+}
+
 static void gl_mesh_draw(const struct gl_mesh_program *p,
       const struct render_pass *pass, bool camera)
 {
    unsigned i;
-   unsigned end   = render_end_part(pass, gl_mesh.num_parts);
+   struct render_draw draw;
    GLuint diffuse = 0;
    GLuint ambient = 0;
+   bool instanced = false;
 
    if (camera)
       glBindTexture(camera_texture_target, camera_texture);
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, gl_mesh.num_parts, &draw); i++)
    {
-      const struct gl_mesh_part *part = &gl_mesh.parts[i];
+      const struct gl_mesh_part *part = &gl_mesh.parts[draw.part];
+      GLint first   = (GLint)(part->first + draw.first);
+      GLsizei count = draw.count ? (GLsizei)draw.count : part->count;
 
       if (!camera && part->ambient != ambient)
       {
@@ -384,22 +401,23 @@ static void gl_mesh_draw(const struct gl_mesh_program *p,
             part->material.specular);
       glUniform2fv(p->uniforms[GL_MESH_MTL_PARAMS], 1,
             part->material.params);
-      if (part->instances)
+      if (instanced != (part->instances != 0))
       {
-         /* The attribute's value is undefined after this. */
-         glEnableVertexAttribArray(3);
+         instanced = !instanced;
+         gl_enable_instances(instanced);
+      }
+      if (instanced)
+      {
          glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(vec3_t),
                (const GLvoid*)part->instances);
-         gl_divisor(3, 1);
-         gl_draw_instanced(GL_TRIANGLES, part->first, part->count,
+         gl_draw_instanced(GL_TRIANGLES, first, count,
                part->num_instances);
-         gl_divisor(3, 0);
-         glDisableVertexAttribArray(3);
-         glVertexAttrib3f(3, 0.0f, 0.0f, 0.0f);
       }
       else
-         glDrawArrays(GL_TRIANGLES, part->first, part->count);
+         glDrawArrays(GL_TRIANGLES, first, count);
    }
+   if (instanced)
+      gl_enable_instances(false);
 
    if (camera)
       glBindTexture(camera_texture_target, 0);

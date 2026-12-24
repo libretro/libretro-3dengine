@@ -1099,7 +1099,7 @@ static void d12_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass, size_t offset)
 {
    unsigned i;
-   unsigned end = render_end_part(pass, d12.num_parts);
+   struct render_draw draw;
    D3D12_VIEWPORT viewport;
    D3D12_RECT scissor;
    math_matrix_4x4 clip;
@@ -1133,9 +1133,9 @@ static void d12_draw_pass(const struct render_frame *frame,
          D12_ROOT_LIGHTING,
          ID3D12Resource_GetGPUVirtualAddress(d12.lighting) + offset);
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, d12.num_parts, &draw); i++)
    {
-      const struct d12_part *part = &d12.parts[i];
+      const struct d12_part *part = &d12.parts[draw.part];
       if (bound[0] != part->maps[0].ptr)
       {
          bound[0] = part->maps[0].ptr;
@@ -1150,8 +1150,9 @@ static void d12_draw_pass(const struct render_frame *frame,
       }
       ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d12.cmd,
             D12_ROOT_MATERIAL, part->material);
-      ID3D12GraphicsCommandList_DrawInstanced(d12.cmd, part->count,
-            part->num_instances, part->first, part->first_instance);
+      ID3D12GraphicsCommandList_DrawInstanced(d12.cmd,
+            draw.count ? draw.count : part->count, part->num_instances,
+            part->first + draw.first, part->first_instance);
    }
 }
 

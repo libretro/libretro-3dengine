@@ -27,7 +27,7 @@ A model's textures can be PNG, JPEG, TGA or DDS files. Faces can have any number
 | Direct3D 12 | DXIL, precompiled |
 | deko3d (Nintendo Switch) | DKSH, precompiled |
 
-All content works with all of them. The image viewer's cubes are drawn as instances of one cube. An OpenGL driver without instancing (before OpenGL 3.3 or OpenGL ES 3, and without the extensions for it) draws the same from a buffer with every cube in it, which for the largest grid is 2.4 GB instead of 25 MB.
+All content works with all of them. The image viewer's cubes are drawn as instances of one cube. The grid is split into blocks: those out of view are skipped, and the nearest are drawn first. An OpenGL driver without instancing (before OpenGL 3.3 or OpenGL ES 3, and without the extensions for it) draws the same from a buffer with every cube in it, which for the largest grid is 2.4 GB instead of 25 MB.
 
 The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. Only the image viewer's camera option needs OpenGL, and asks for it.
 

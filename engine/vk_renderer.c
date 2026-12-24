@@ -1681,7 +1681,7 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    struct render_transform transform;
    struct render_lighting lighting;
    const struct render_pass *pass = &frame->passes[index];
-   unsigned end                   = render_end_part(pass, vkr.num_parts);
+   struct render_draw draw;
 
    viewport.x             = (float)pass->x;
    viewport.y             = 0.0f;
@@ -1708,12 +1708,13 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
          vkr.pipe_layout, 0, 1, &vkr.frame_set, 1, &offset);
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, vkr.num_parts, &draw); i++)
    {
-      const struct vkr_part *part = &vkr.parts[i];
+      const struct vkr_part *part = &vkr.parts[draw.part];
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
             vkr.pipe_layout, 1, 1, &part->set, 0, NULL);
-      vkCmdDraw(cmd, part->count, part->num_instances, part->first,
+      vkCmdDraw(cmd, draw.count ? draw.count : part->count,
+            part->num_instances, part->first + draw.first,
             part->first_instance);
    }
 }

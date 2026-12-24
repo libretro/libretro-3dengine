@@ -970,7 +970,7 @@ static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i;
-   unsigned end = render_end_part(pass, dk_ren.num_parts);
+   struct render_draw draw;
    DkViewport viewport;
    DkScissor scissor;
    math_matrix_4x4 clip;
@@ -1003,9 +1003,9 @@ static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
    dkCmdBufPushConstants(cmd, uniforms + DK_REN_TRANSFORM_SIZE,
          (uint32_t)DK_REN_LIGHTING_SIZE, 0, sizeof(lighting), &lighting);
 
-   for (i = pass->first_part; i < end; i++)
+   for (i = 0; render_get_draw(pass, i, dk_ren.num_parts, &draw); i++)
    {
-      const struct dk_ren_part *part = &dk_ren.parts[i];
+      const struct dk_ren_part *part = &dk_ren.parts[draw.part];
       if (     !bound
             || bound->part_maps[0] != part->part_maps[0]
             || bound->part_maps[1] != part->part_maps[1])
@@ -1015,8 +1015,9 @@ static void dk_ren_draw_pass(DkCmdBuf cmd, const struct render_frame *frame,
       dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment,
             DK_REN_UNIFORM_MATERIAL, part->part_material,
             (uint32_t)DK_REN_MATERIAL_STRIDE);
-      dkCmdBufDraw(cmd, DkPrimitive_Triangles, part->part_count,
-            part->part_num_instances, part->part_first,
+      dkCmdBufDraw(cmd, DkPrimitive_Triangles,
+            draw.count ? draw.count : part->part_count,
+            part->part_num_instances, part->part_first + draw.first,
             part->part_first_instance);
    }
 }

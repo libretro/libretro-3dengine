@@ -38,6 +38,14 @@ enum render_mode
    RENDER_MODE_COUNT
 };
 
+/* A part of the scene, or some of its vertices */
+struct render_draw
+{
+   unsigned part;
+   unsigned first;        /* from the part's own first */
+   unsigned count;        /* 0 for all of them */
+};
+
 struct render_pass
 {
    math_matrix_4x4 proj;  /* OpenGL clip space, Y up */
@@ -46,12 +54,12 @@ struct render_pass
    unsigned x;            /* viewport origin in pixels */
    unsigned width;
    unsigned height;
-   unsigned first_part;   /* of the scene's */
-   unsigned num_parts;    /* or RENDER_ALL_PARTS */
+   const struct render_draw *draws; /* borrowed, in the order to draw
+                           * them and no part twice. NULL for every part */
+   unsigned num_draws;
 };
 
 #define RENDER_MAX_PASSES 2
-#define RENDER_ALL_PARTS  ((unsigned)-1)
 
 struct render_frame
 {
@@ -155,8 +163,10 @@ void render_fill_lighting(struct render_lighting *out,
 void render_fill_material(struct render_material *out,
       const struct obj_material *material);
 
-/* The parts a pass draws, up to but not including the one returned */
-unsigned render_end_part(const struct render_pass *pass, unsigned num_parts);
+/* A pass's draw number index of a scene with num_parts parts. False past
+ * the last one. */
+bool render_get_draw(const struct render_pass *pass, unsigned index,
+      unsigned num_parts, struct render_draw *draw);
 
 /* The textures a part samples: its diffuse map, and its ambient map or
  * failing that the diffuse one. An index into the scene's textures,

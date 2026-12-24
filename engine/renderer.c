@@ -59,13 +59,22 @@ void render_fill_material(struct render_material *out,
    out->params[3] = 0.0f;
 }
 
-unsigned render_end_part(const struct render_pass *pass, unsigned num_parts)
+bool render_get_draw(const struct render_pass *pass, unsigned index,
+      unsigned num_parts, struct render_draw *draw)
 {
-   if (pass->first_part >= num_parts)
-      return pass->first_part;
-   if (pass->num_parts > num_parts - pass->first_part)
-      return num_parts;
-   return pass->first_part + pass->num_parts;
+   if (pass->draws)
+   {
+      if (index >= pass->num_draws)
+         return false;
+      *draw       = pass->draws[index];
+   }
+   else
+   {
+      draw->part  = index;
+      draw->first = 0;
+      draw->count = 0;
+   }
+   return draw->part < num_parts;
 }
 
 void render_pick_textures(const struct obj_scene *scene,

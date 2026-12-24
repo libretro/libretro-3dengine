@@ -363,8 +363,7 @@ static void modelviewer_vr_passes(struct render_frame *frame)
       pass->x      = i * vr_eye_width;
       pass->width  = vr_eye_width;
       pass->height = vr_eye_height;
-      pass->first_part = 0;
-      pass->num_parts  = RENDER_ALL_PARTS;
+      pass->draws  = NULL;
    }
    frame->num_passes = 2;
 }
@@ -413,8 +412,7 @@ static void modelviewer_run(void)
       pass->x          = 0;
       pass->width      = frame.width;
       pass->height     = frame.height;
-      pass->first_part = 0;
-      pass->num_parts  = RENDER_ALL_PARTS;
+      pass->draws  = NULL;
       frame.num_passes = 1;
    }
 
