@@ -17,6 +17,7 @@
 
 #include "obj.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +36,23 @@ struct obj_named_material
 {
    struct obj_slice name;
    struct obj_material material;
+};
+
+/* A corner of the face being read. The links are for faces that are cut up
+ * by ear: what is left of the outline. */
+struct obj_corner
+{
+   struct obj_vertex vertex;
+   unsigned prev;
+   unsigned next;
+   bool lit;             /* has a normal */
+};
+
+/* A face seen from its front, along the axis it faces the most */
+struct obj_plane
+{
+   unsigned x;
+   unsigned y;
 };
 
 struct obj_file
@@ -359,6 +377,7 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
    struct obj_file first;
    unsigned max_parts = 1;
    unsigned max_files = 1;
+   unsigned max_corners = 3;
    size_t path_len    = strlen(path);
 
    memset(scene, 0, sizeof(*scene));
@@ -388,6 +407,8 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
             corners++;
          if (corners > 2)
             scene->max_vertices += (corners - 2) * 3;
+         if (corners > max_corners)
+            max_corners = corners;
       }
       else if (obj_slice_is(&key, "usemtl") || obj_slice_is(&key, "texture"))
          max_parts++;
@@ -401,7 +422,8 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
    scene->arena = calloc(1, sizeof(float) *
          (  ((size_t)scene->num_positions + 1) * 3
           + ((size_t)scene->num_normals   + 1) * 3
-          + ((size_t)scene->num_texcoords + 1) * 2));
+          + ((size_t)scene->num_texcoords + 1) * 2)
+         + (size_t)max_corners * sizeof(struct obj_corner));
 
    if (!scene->files)
       data_transfer_free(first.data);
@@ -428,12 +450,12 @@ static size_t obj_index(const char **pos, const char *end, unsigned count)
    return index > 0 && index <= (long)count ? (size_t)index : 0;
 }
 
-/* Vertex, Vertex/Texcoord, Vertex//Normal or Vertex/Texcoord/Normal. False
- * if there is no normal. */
-static bool obj_corner(const struct obj_slice *token,
+/* Vertex, Vertex/Texcoord, Vertex//Normal or Vertex/Texcoord/Normal */
+static void obj_parse_corner(const struct obj_slice *token,
       vec3_t *positions, vec3_t *normals, const float *texcoords,
-      unsigned nv, unsigned nn, unsigned nt, struct obj_vertex *out)
+      unsigned nv, unsigned nn, unsigned nt, struct obj_corner *corner)
 {
+   struct obj_vertex *out = &corner->vertex;
    const char *ptr    = token->ptr;
    const char *finish = token->ptr + token->len;
    size_t vert        = obj_index(&ptr, finish, nv);
@@ -455,23 +477,29 @@ static bool obj_corner(const struct obj_slice *token,
    vec3_copy(out->normal, normals[normal]);
    out->tex[0] = texcoords[tex * 2 + 0];
    out->tex[1] = texcoords[tex * 2 + 1];
-   return normal != 0;
+   corner->lit = normal != 0;
 }
 
 /* Corners without a normal get the triangle's own. */
 static void obj_put_triangle(struct obj_vertex *dst,
-      const struct obj_vertex *corners, const bool *lit)
+      const struct obj_corner *a, const struct obj_corner *b,
+      const struct obj_corner *c)
 {
    unsigned i;
+   const struct obj_corner *corners[3];
    vec3_t face = { 0.0f, 0.0f, 0.0f };
 
-   if (!lit[0] || !lit[1] || !lit[2])
+   corners[0] = a;
+   corners[1] = b;
+   corners[2] = c;
+
+   if (!a->lit || !b->lit || !c->lit)
    {
       vec3_t ab, ac;
-      vec3_copy(ab, corners[1].vert);
-      vec3_subtract(ab, corners[0].vert);
-      vec3_copy(ac, corners[2].vert);
-      vec3_subtract(ac, corners[0].vert);
+      vec3_copy(ab, b->vertex.vert);
+      vec3_subtract(ab, a->vertex.vert);
+      vec3_copy(ac, c->vertex.vert);
+      vec3_subtract(ac, a->vertex.vert);
       vec3_cross(face, ab, ac);
       /* Nothing is seen of one without an area. */
       if (vec3_dot(face, face) > 0.0f)
@@ -482,13 +510,109 @@ static void obj_put_triangle(struct obj_vertex *dst,
 
    for (i = 0; i < 3; i++)
    {
-      struct obj_vertex vertex = corners[i];
-      if (!lit[i])
+      struct obj_vertex vertex = corners[i]->vertex;
+      if (!corners[i]->lit)
       {
          vec3_copy(vertex.normal, face);
       }
       memcpy(&dst[i], &vertex, sizeof(vertex));
    }
+}
+
+/* ---- faces of more than three corners -------------------------------- */
+
+/* Twice the area of a triangle, negative if it is seen from behind */
+static double obj_area(const struct obj_plane *plane,
+      const struct obj_corner *a, const struct obj_corner *b,
+      const struct obj_corner *c)
+{
+   double ax = a->vertex.vert[plane->x];
+   double ay = a->vertex.vert[plane->y];
+   return (b->vertex.vert[plane->x] - ax) * (c->vertex.vert[plane->y] - ay)
+        - (b->vertex.vert[plane->y] - ay) * (c->vertex.vert[plane->x] - ax);
+}
+
+/* Whether triangles around the first corner would not make up the face:
+ * some would lie outside it, turned the other way. */
+static bool obj_face_is_concave(const struct obj_corner *corners,
+      unsigned count, struct obj_plane *plane)
+{
+   unsigned i, axis;
+   double normal[3]   = { 0.0, 0.0, 0.0 };
+   const float *first = corners[0].vertex.vert;
+
+   for (i = 2; i < count; i++)
+   {
+      const float *b = corners[i - 1].vertex.vert;
+      const float *c = corners[i].vertex.vert;
+      for (axis = 0; axis < 3; axis++)
+      {
+         unsigned x    = (axis + 1) % 3;
+         unsigned y    = (axis + 2) % 3;
+         normal[axis] +=
+              ((double)b[x] - first[x]) * ((double)c[y] - first[y])
+            - ((double)b[y] - first[y]) * ((double)c[x] - first[x]);
+      }
+   }
+
+   axis = 0;
+   for (i = 1; i < 3; i++)
+      if (fabs(normal[i]) > fabs(normal[axis]))
+         axis = i;
+   plane->x = (axis + (normal[axis] < 0.0 ? 2 : 1)) % 3;
+   plane->y = (axis + (normal[axis] < 0.0 ? 1 : 2)) % 3;
+
+   for (i = 2; i < count; i++)
+      if (obj_area(plane, &corners[0], &corners[i - 1], &corners[i]) < 0.0)
+         return true;
+   return false;
+}
+
+static bool obj_same_place(const struct obj_plane *plane,
+      const struct obj_corner *a, const struct obj_corner *b)
+{
+   return a->vertex.vert[plane->x] == b->vertex.vert[plane->x]
+       && a->vertex.vert[plane->y] == b->vertex.vert[plane->y];
+}
+
+/* Whether the triangle at this corner is all inside what is left of the
+ * face. Only a corner that points inwards can be in its way. */
+static bool obj_is_ear(const struct obj_plane *plane,
+      const struct obj_corner *corners, const struct obj_corner *b)
+{
+   const struct obj_corner *a = &corners[b->prev];
+   const struct obj_corner *c = &corners[b->next];
+   const struct obj_corner *p;
+   double area                = obj_area(plane, a, b, c);
+
+   if (area <= 0.0)
+      return area == 0.0;
+
+   for (p = &corners[c->next]; p != a; p = &corners[p->next])
+   {
+      if (     obj_area(plane, a, b, p) >= 0.0
+            && obj_area(plane, b, c, p) >= 0.0
+            && obj_area(plane, c, a, p) >= 0.0
+            && obj_area(plane, &corners[p->prev], p,
+               &corners[p->next]) <= 0.0
+            && !obj_same_place(plane, p, a)
+            && !obj_same_place(plane, p, b)
+            && !obj_same_place(plane, p, c))
+         return false;
+   }
+   return true;
+}
+
+/* The corner to cut off next. An outline that crosses itself can have none
+ * that is right: any will do then. */
+static unsigned obj_find_ear(const struct obj_plane *plane,
+      const struct obj_corner *corners, unsigned start, unsigned count)
+{
+   unsigned at = start;
+   for (; count; count--, at = corners[at].next)
+      if (obj_is_ear(plane, corners, &corners[at]))
+         return at;
+   return start;
 }
 
 bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
@@ -504,6 +628,8 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
    vec3_t *positions           = (vec3_t*)scene->arena;
    vec3_t *normals             = positions + scene->num_positions + 1;
    float  *texcoords           = (float*)(normals + scene->num_normals + 1);
+   struct obj_corner *corners  = (struct obj_corner*)
+      (texcoords + ((size_t)scene->num_texcoords + 1) * 2);
    const struct obj_file *mtl  = NULL;
    const struct obj_file *file = &scene->files[0];
    const char *pos             = file->text;
@@ -523,36 +649,61 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
          obj_floats(line, &texcoords[++nt * 2], 2);
       else if (obj_slice_is(&key, "f"))
       {
-         /* As a fan around the first corner: its first, last and next
-          * one */
-         struct obj_vertex fan[3];
-         bool lit[3];
-         unsigned corners = 0;
+         struct obj_plane plane;
+         unsigned left;
+         bool concave   = false;
+         unsigned at    = 1;
+         unsigned count = 0;
 
          while (obj_face_token(&line, &token))
+            obj_parse_corner(&token, positions, normals, texcoords,
+                  nv, nn, nt, &corners[count++]);
+         if (count < 3)
+            continue;
+
+         if (!part)
          {
-            unsigned slot = corners < 2 ? corners : 2;
+            part           = &scene->parts[scene->num_parts++];
+            part->material = material;
+            part->first    = scene->num_vertices;
+            part->num_instances = 1;
+         }
 
-            lit[slot] = obj_corner(&token, positions, normals, texcoords,
-                  nv, nn, nt, &fan[slot]);
-            if (++corners < 3)
-               continue;
+         if (count > 3)
+            concave = obj_face_is_concave(corners, count, &plane);
+         for (i = 0; concave && i < count; i++)
+         {
+            corners[i].prev = (i ? i : count) - 1;
+            corners[i].next = i + 1 < count ? i + 1 : 0;
+         }
 
-            if (!part)
+         /* A triangle at a time: around the first corner, or a corner that
+          * can be cut off */
+         for (left = count; left > 2; left--)
+         {
+            struct obj_corner *a = &corners[0];
+            struct obj_corner *b = &corners[at];
+            struct obj_corner *c = &corners[at + 1];
+
+            if (concave)
             {
-               part           = &scene->parts[scene->num_parts++];
-               part->material = material;
-               part->first    = scene->num_vertices;
-               part->num_instances = 1;
+               b       = &corners[obj_find_ear(&plane, corners, at, left)];
+               a       = &corners[b->prev];
+               c       = &corners[b->next];
+               a->next = b->next;
+               c->prev = b->prev;
+               /* Not the one next to it: that makes slivers. */
+               at      = c->next;
             }
-            obj_put_triangle(&dst[scene->num_vertices], fan, lit);
+            else
+               at++;
+
+            obj_put_triangle(&dst[scene->num_vertices], a, b, c);
             scene->num_vertices += 3;
             part->count         += 3;
             if (triangle)
-               triangle(userdata, fan[0].vert, fan[1].vert, fan[2].vert);
-
-            fan[1] = fan[2];
-            lit[1] = lit[2];
+               triangle(userdata, a->vertex.vert, b->vertex.vert,
+                     c->vertex.vert);
          }
       }
       /* Not standard OBJ, but do it like this for simplicity ... */
