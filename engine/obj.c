@@ -21,7 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <compat/posix_string.h>
 #include <retro_miscellaneous.h>
+#include <file/file_path.h>
 #include <string/rstrtod.h>
 #include <formats/data_transfer.h>
 #include <streams/data_transfer_file.h>
@@ -67,12 +69,14 @@ struct obj_file
 
 /* ---- text ----------------------------------------------------------- */
 
+/* A line can go on after a backslash and a newline: see obj_next_line(). */
 static bool obj_is_blank(char c)
 {
-   return c == ' ' || c == '\t' || c == '\r';
+   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-/* The next line that is not blank, without the space around it. */
+/* The next line that is not blank, without the space around it. One that
+ * ends in a backslash goes on in the next, which stays in there. */
 static bool obj_next_line(const char **pos, const char *end,
       struct obj_slice *line)
 {
@@ -89,6 +93,14 @@ static bool obj_next_line(const char **pos, const char *end,
          ptr++;
       while (eol > ptr && obj_is_blank(eol[-1]))
          eol--;
+      while (eol > ptr && eol[-1] == '\\' && *pos < end)
+      {
+         const char *next = (const char*)memchr(*pos, '\n', end - *pos);
+         eol  = next ? next : end;
+         *pos = next ? next + 1 : end;
+         while (eol > ptr && obj_is_blank(eol[-1]))
+            eol--;
+      }
       if (eol > ptr)
       {
          line->ptr = ptr;
@@ -135,7 +147,9 @@ static bool obj_token(struct obj_slice *line, struct obj_slice *token)
 {
    const char *space;
 
-   while (line->len && obj_is_blank(*line->ptr))
+   while (line->len && (obj_is_blank(*line->ptr)
+            || (*line->ptr == '\\' && line->len > 1
+               && (line->ptr[1] == '\n' || line->ptr[1] == '\r'))))
    {
       line->ptr++;
       line->len--;
@@ -155,6 +169,12 @@ static bool obj_slice_is(const struct obj_slice *s, const char *str)
 {
    size_t len = strlen(str);
    return s->len == len && !memcmp(s->ptr, str, len);
+}
+
+/* For the keywords of an .mtl, which not everybody writes alike */
+static bool obj_slice_is_word(const struct obj_slice *s, const char *str)
+{
+   return s->len == strlen(str) && !strncasecmp(s->ptr, str, s->len);
 }
 
 static bool obj_slice_eq(const struct obj_slice *a, const struct obj_slice *b)
@@ -179,6 +199,29 @@ static void obj_floats(struct obj_slice line, float *out, unsigned count)
    }
 }
 
+/* The second and third are the first's if there is only that. */
+static void obj_color(struct obj_slice line, float *out)
+{
+   struct obj_slice first = line;
+   struct obj_slice token;
+
+   if (obj_token(&line, &token) && !obj_token(&line, &token))
+   {
+      obj_floats(first, out, 1);
+      out[1] = out[0];
+      out[2] = out[0];
+   }
+   else
+      obj_floats(first, out, 3);
+}
+
+static bool obj_is_number(const struct obj_slice *token)
+{
+   size_t end = 0;
+   rstrtof_len(token->ptr, token->len, &end);
+   return end == token->len;
+}
+
 static long obj_int(const char **pos, const char *end)
 {
    long val        = 0;
@@ -197,7 +240,8 @@ static long obj_int(const char **pos, const char *end)
 
 /* ---- files ---------------------------------------------------------- */
 
-/* dir's directory, a slash and name. */
+/* dir's directory, a slash and name. Names often come from Windows, with
+ * backslashes, which only Windows understands. */
 static bool obj_join_path(char *s, size_t len, const char *dir,
       const char *name, size_t name_len, const char *suffix)
 {
@@ -212,7 +256,8 @@ static bool obj_join_path(char *s, size_t len, const char *dir,
    if (dir_len + name_len + suffix_len + 1 > len)
       return false;
    memcpy(s, dir, dir_len);
-   memcpy(s + dir_len, name, name_len);
+   for (i = 0; i < name_len; i++)
+      s[dir_len + i] = name[i] == '\\' ? '/' : name[i];
    memcpy(s + dir_len + name_len, suffix, suffix_len + 1);
    return true;
 }
@@ -231,13 +276,36 @@ static bool obj_file_open(struct obj_file *file)
    file->text = (const char*)data_transfer_ptr(file->data, &file->len);
    if (!file->text)
       file->len = 0;
+   /* A byte order mark */
+   else if (file->len >= 3 && !memcmp(file->text, "\xef\xbb\xbf", 3))
+   {
+      file->text += 3;
+      file->len  -= 3;
+   }
    return true;
 }
 
 bool obj_texture_path(const struct obj_texture *tex, char *s, size_t len)
 {
-   return obj_join_path(s, len, tex->dir, tex->name, tex->name_len,
-         tex->suffix);
+   size_t i;
+   const char *name = tex->name;
+   size_t name_len  = tex->name_len;
+
+   /* A full path is most often one of the computer the file was made on:
+    * then the texture is looked for next to the file. */
+   if (     (name_len > 1 && name[1] == ':')
+         || (name_len > 0 && (name[0] == '/' || name[0] == '\\')))
+   {
+      if (     obj_join_path(s, len, "", name, name_len, tex->suffix)
+            && path_is_valid(s))
+         return true;
+      for (i = name_len; i > 0; i--)
+         if (name[i - 1] == '/' || name[i - 1] == '\\' || name[i - 1] == ':')
+            break;
+      name     += i;
+      name_len -= i;
+   }
+   return obj_join_path(s, len, tex->dir, name, name_len, tex->suffix);
 }
 
 /* ---- materials ------------------------------------------------------ */
@@ -291,10 +359,67 @@ static int obj_add_texture(struct obj_scene *scene, const char *dir,
    return (int)scene->num_textures++;
 }
 
+/* A texture's name comes after its options, which are left out. It can have
+ * spaces in it. */
+static void obj_skip_options(struct obj_slice *line)
+{
+   static const struct
+   {
+      const char *name;
+      unsigned values;
+      bool numbers;       /* as many of them as there are */
+   } options[] = {
+      { "-blendu",  1, false },
+      { "-blendv",  1, false },
+      { "-boost",   1, false },
+      { "-bm",      1, false },
+      { "-cc",      1, false },
+      { "-clamp",   1, false },
+      { "-imfchan", 1, false },
+      { "-mm",      2, false },
+      { "-o",       3, true },
+      { "-s",       3, true },
+      { "-t",       3, true },
+      { "-texres",  1, false },
+      { "-type",    1, false }
+   };
+   struct obj_slice token;
+   struct obj_slice rest = *line;
+
+   while (obj_token(&rest, &token) && *token.ptr == '-')
+   {
+      unsigned i, j;
+      for (i = 0; i < ARRAY_SIZE(options); i++)
+         if (obj_slice_is_word(&token, options[i].name))
+            break;
+      if (i == ARRAY_SIZE(options))
+         return;
+      for (j = 0; j < options[i].values; j++)
+      {
+         struct obj_slice before = rest;
+         if (!obj_token(&rest, &token))
+            break;
+         if (options[i].numbers && !obj_is_number(&token))
+         {
+            rest = before;
+            break;
+         }
+      }
+      *line = rest;
+   }
+
+   while (line->len && obj_is_blank(*line->ptr))
+   {
+      line->ptr++;
+      line->len--;
+   }
+}
+
 static void obj_parse_mtl(struct obj_scene *scene, struct obj_file *file)
 {
    struct obj_slice line;
    unsigned count           = 0;
+   bool has_d               = false;
    struct obj_material *mat = NULL;
    const char *pos          = file->text;
    const char *end          = file->text + file->len;
@@ -302,7 +427,7 @@ static void obj_parse_mtl(struct obj_scene *scene, struct obj_file *file)
    while (obj_next_line(&pos, end, &line))
    {
       struct obj_slice key = obj_keyword(&line);
-      if (obj_slice_is(&key, "newmtl"))
+      if (obj_slice_is_word(&key, "newmtl"))
          count++;
    }
 
@@ -315,58 +440,90 @@ static void obj_parse_mtl(struct obj_scene *scene, struct obj_file *file)
    {
       struct obj_slice key = obj_keyword(&line);
 
-      if (obj_slice_is(&key, "newmtl"))
+      if (obj_slice_is_word(&key, "newmtl"))
       {
          struct obj_named_material *named =
             &file->materials[file->num_materials++];
          named->name = line;
          mat         = &named->material;
+         has_d       = false;
          obj_material_init(mat);
       }
       else if (!mat)
          continue;
-      else if (obj_slice_is(&key, "Ka"))
+      else if (obj_slice_is_word(&key, "Ka"))
       {
-         obj_floats(line, mat->ambient, 3);
+         obj_color(line, mat->ambient);
          mat->has_ambient = true;
       }
-      else if (obj_slice_is(&key, "Kd"))
+      else if (obj_slice_is_word(&key, "Kd"))
       {
-         obj_floats(line, mat->diffuse, 3);
+         obj_color(line, mat->diffuse);
          mat->has_diffuse = true;
       }
-      else if (obj_slice_is(&key, "Ks"))
-         obj_floats(line, mat->specular, 3);
-      else if (obj_slice_is(&key, "Ns"))
+      else if (obj_slice_is_word(&key, "Ks"))
+         obj_color(line, mat->specular);
+      else if (obj_slice_is_word(&key, "Ns"))
          obj_floats(line, &mat->specular_power, 1);
-      else if (obj_slice_is(&key, "d"))
-         obj_floats(line, &mat->alpha_mod, 1);
-      else if (obj_slice_is(&key, "Tr"))
+      else if (obj_slice_is_word(&key, "d"))
       {
          obj_floats(line, &mat->alpha_mod, 1);
-         mat->alpha_mod = 1.0f - mat->alpha_mod;
+         has_d = true;
       }
-      else if (obj_slice_is(&key, "map_Kd"))
+      /* The opposite of d, but some take it for the same: d counts if
+       * there are both, and nobody means a material that is not there. */
+      else if (obj_slice_is_word(&key, "Tr"))
+      {
+         float tr;
+         obj_floats(line, &tr, 1);
+         if (!has_d)
+            mat->alpha_mod = tr < 1.0f ? 1.0f - tr : 1.0f;
+      }
+      else if (obj_slice_is_word(&key, "map_Kd"))
+      {
+         obj_skip_options(&line);
          mat->diffuse_map = obj_add_texture(scene, file->path, &line, "");
-      else if (obj_slice_is(&key, "map_Ka"))
+      }
+      else if (obj_slice_is_word(&key, "map_Ka"))
+      {
+         obj_skip_options(&line);
          mat->ambient_map = obj_add_texture(scene, file->path, &line, "");
+      }
    }
 }
 
-/* The last of that name in the last .mtl read. */
-static void obj_find_material(const struct obj_file *file,
+/* The last of that name so far. The first file is the .obj. */
+static void obj_find_material(const struct obj_scene *scene,
       const struct obj_slice *name, struct obj_material *mat)
 {
-   unsigned i;
-   for (i = file->num_materials; i > 0; i--)
+   unsigned i, j;
+   for (j = scene->num_files; j > 1; j--)
    {
-      if (obj_slice_eq(&file->materials[i - 1].name, name))
+      const struct obj_file *file = &scene->files[j - 1];
+      for (i = file->num_materials; i > 0; i--)
       {
-         *mat = file->materials[i - 1].material;
-         return;
+         if (obj_slice_eq(&file->materials[i - 1].name, name))
+         {
+            *mat = file->materials[i - 1].material;
+            return;
+         }
       }
    }
    obj_material_init(mat);
+}
+
+static bool obj_add_mtl(struct obj_scene *scene, const char *dir,
+      const struct obj_slice *name)
+{
+   struct obj_file *lib = &scene->files[scene->num_files];
+
+   if (     !obj_join_path(lib->path, sizeof(lib->path), dir,
+               name->ptr, name->len, "")
+         || !obj_file_open(lib))
+      return false;
+   scene->num_files++;
+   obj_parse_mtl(scene, lib);
+   return true;
 }
 
 /* A face's next corner */
@@ -420,7 +577,8 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
       else if (obj_slice_is(&key, "usemtl") || obj_slice_is(&key, "texture"))
          max_parts++;
       else if (obj_slice_is(&key, "mtllib"))
-         max_files++;
+         while (obj_token(&line, &token))
+            max_files++;
    }
 
    scene->max_parts = max_parts;
@@ -638,7 +796,6 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
    float  *texcoords           = (float*)(normals + scene->num_normals + 1);
    struct obj_corner *corners  = (struct obj_corner*)
       (texcoords + ((size_t)scene->num_texcoords + 1) * 2);
-   const struct obj_file *mtl  = NULL;
    const struct obj_file *file = &scene->files[0];
    const char *pos             = file->text;
    const char *end             = file->text + file->len;
@@ -726,24 +883,14 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
       else if (obj_slice_is(&key, "usemtl"))
       {
          part = NULL;
-         if (mtl)
-            obj_find_material(mtl, &line, &material);
-         else
-            obj_material_init(&material);
+         obj_find_material(scene, &line, &material);
       }
-      else if (obj_slice_is(&key, "mtllib"))
+      /* One name with spaces in it, or several */
+      else if (     obj_slice_is(&key, "mtllib") && line.len
+            && !obj_add_mtl(scene, file->path, &line))
       {
-         struct obj_file *lib = &scene->files[scene->num_files];
-
-         mtl = NULL;
-         if (     obj_join_path(lib->path, sizeof(lib->path), file->path,
-                     line.ptr, line.len, "")
-               && obj_file_open(lib))
-         {
-            scene->num_files++;
-            obj_parse_mtl(scene, lib);
-            mtl = lib;
-         }
+         while (obj_token(&line, &token))
+            obj_add_mtl(scene, file->path, &token);
       }
    }
 
