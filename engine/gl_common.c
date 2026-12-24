@@ -55,9 +55,57 @@ static struct
    bool pbo;
 } gl_caps;
 
+gl_draw_instanced_t gl_draw_instanced;
+gl_divisor_t gl_divisor;
+
+/* Neither of glsym's lists has the core functions. */
+static void gl_common_init_instancing(void)
+{
+   const char *draw       = NULL;
+   const char *divisor    = NULL;
+   const char *version    = (const char*)glGetString(GL_VERSION);
+   const char *extensions = NULL;
+
+   gl_draw_instanced = NULL;
+   gl_divisor        = NULL;
+   if (!version)
+      return;
+#ifdef HAVE_OPENGLES
+   if (!strncmp(version, "OpenGL ES ", 10) && version[10] >= '3')
+#else
+   if (     version[0] >= '4'
+         || (version[0] == '3' && version[1] == '.' && version[2] >= '3'))
+#endif
+   {
+      draw    = "glDrawArraysInstanced";
+      divisor = "glVertexAttribDivisor";
+   }
+   else if ((extensions = (const char*)glGetString(GL_EXTENSIONS)))
+   {
+      if (     strstr(extensions, "GL_ARB_draw_instanced")
+            && strstr(extensions, "GL_ARB_instanced_arrays"))
+      {
+         draw    = "glDrawArraysInstancedARB";
+         divisor = "glVertexAttribDivisorARB";
+      }
+      else if (strstr(extensions, "GL_EXT_instanced_arrays"))
+      {
+         draw    = "glDrawArraysInstancedEXT";
+         divisor = "glVertexAttribDivisorEXT";
+      }
+   }
+   if (!draw)
+      return;
+   gl_draw_instanced = (gl_draw_instanced_t)hw_render.get_proc_address(draw);
+   gl_divisor        = (gl_divisor_t)hw_render.get_proc_address(divisor);
+   if (!gl_draw_instanced || !gl_divisor)
+      gl_draw_instanced = NULL;
+}
+
 void gl_common_init(void)
 {
    rglgen_resolve_symbols(hw_render.get_proc_address);
+   gl_common_init_instancing();
    memset(&gl_caps, 0, sizeof(gl_caps));
 #ifndef HAVE_OPENGLES
    {

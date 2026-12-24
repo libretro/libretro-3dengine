@@ -2,7 +2,10 @@
  * runs. A line a string: C89 promises no more than 509 characters in one.
  *
  * Vertex constants: struct render_transform at c0. Pixel constants: struct
- * render_lighting at c0, struct render_material at c3. */
+ * render_lighting at c0, struct render_material at c3.
+ *
+ * MODE is enum render_mode for the pixel shader, and for the vertex shader
+ * whether it draws instances. */
 
 static const char *const mesh_hlsl[] = {
    "float4x4 model : register(c0);\n",
@@ -14,9 +17,16 @@ static const char *const mesh_hlsl[] = {
    "   float3 pos : TEXCOORD2;\n",
    "};\n",
    "void vs_main(float3 vertex : POSITION, float3 normal : NORMAL,\n",
-   "      float2 tex : TEXCOORD0, out float4 position : POSITION,\n",
+   "      float2 tex : TEXCOORD0,\n",
+   "#if MODE == 1\n",
+   "      float3 offset : TEXCOORD1,\n",
+   "#endif\n",
+   "      out float4 position : POSITION,\n",
    "      out Varyings o)\n",
    "{\n",
+   "#if MODE == 1\n",
+   "   vertex += offset;\n",
+   "#endif\n",
    "   float4 v = float4(vertex, 1.0);\n",
    "   position = mul(mvp, v);\n",
    "   o.tex = tex;\n",

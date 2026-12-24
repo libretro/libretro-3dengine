@@ -51,12 +51,15 @@ struct obj_material
    int ambient_map;
 };
 
-/* One draw call's worth of vertices that share a material. */
+/* One draw call's worth of vertices that share a material, drawn once
+ * for each instance: at that one's offset. */
 struct obj_part
 {
    struct obj_material material;
    unsigned first;
    unsigned count;
+   unsigned first_instance;
+   unsigned num_instances;
 };
 
 struct obj_file;

@@ -40,6 +40,8 @@ struct d11_part
    ID3D11ShaderResourceView *maps[2]; /* borrowed from d11.textures */
    UINT first;
    UINT count;
+   UINT first_instance;
+   UINT num_instances;
 };
 
 /* A frame's texture, one per sync index */
@@ -78,6 +80,7 @@ static struct
    /* The scene */
    ID3D11Buffer *vertices;
    ID3D11Buffer *vertices_staging;
+   UINT instances;     /* where in vertices */
    ID3D11ShaderResourceView **textures; /* the last one is plain white */
    struct d11_part *parts;
    unsigned num_textures;
@@ -343,16 +346,18 @@ static void d11_free_scene(void)
 }
 
 /* Holds the context until d11_scene_end(). */
-static struct obj_vertex *d11_scene_begin(unsigned max_vertices)
+static struct obj_vertex *d11_scene_begin(unsigned max_vertices,
+      unsigned num_instances)
 {
    D3D11_MAPPED_SUBRESOURCE map;
-   UINT size = max_vertices * sizeof(struct obj_vertex);
+   UINT size = (UINT)RENDER_SCENE_SIZE(max_vertices, num_instances);
 
    if (!d11.inited)
       return NULL;
    d11_lock();
    d11_free_scene();
 
+   d11.instances        = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
    d11.vertices         = d11_buffer_new(size, D3D11_USAGE_DEFAULT,
          D3D11_BIND_VERTEX_BUFFER, NULL);
    d11.vertices_staging = d11_buffer_new(size, D3D11_USAGE_STAGING, 0, NULL);
@@ -402,6 +407,8 @@ static bool d11_load_scene(const struct obj_scene *scene, bool *loaded)
          out->maps[j] = d11.textures[maps[j]];
       out->first = part->first;
       out->count = part->count;
+      out->first_instance = part->first_instance;
+      out->num_instances  = part->num_instances;
    }
    return true;
 }
@@ -479,7 +486,9 @@ static bool d11_init_shaders(void)
       { "TEXCOORD", 1, DXGI_FORMAT_R32G32B32_FLOAT, 0,
          offsetof(struct obj_vertex, normal), D3D11_INPUT_PER_VERTEX_DATA, 0 },
       { "TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0,
-         offsetof(struct obj_vertex, tex), D3D11_INPUT_PER_VERTEX_DATA, 0 }
+         offsetof(struct obj_vertex, tex), D3D11_INPUT_PER_VERTEX_DATA, 0 },
+      { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32_FLOAT, 1,
+         0, D3D11_INPUT_PER_INSTANCE_DATA, 1 }
    };
    unsigned i;
    const void *code[RENDER_MODE_COUNT];
@@ -681,17 +690,25 @@ static bool d11_buffer_write(ID3D11Buffer *buffer, const void *data,
 static void d11_set_state(const struct d11_slot *slot, enum render_mode mode)
 {
    ID3D11SamplerState *samplers[2];
-   UINT stride = sizeof(struct obj_vertex);
-   UINT offset = 0;
+   ID3D11Buffer *buffers[2];
+   UINT strides[2];
+   UINT offsets[2];
 
    samplers[0] = d11.nearest ? d11.sampler_nearest : d11.sampler;
    samplers[1] = samplers[0];
 
+   buffers[0]  = d11.vertices;
+   buffers[1]  = d11.vertices;
+   strides[0]  = sizeof(struct obj_vertex);
+   strides[1]  = sizeof(vec3_t);
+   offsets[0]  = 0;
+   offsets[1]  = d11.instances;
+
    ID3D11DeviceContext_IASetInputLayout(d11.ctx, d11.layout);
    ID3D11DeviceContext_IASetPrimitiveTopology(d11.ctx,
          D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   ID3D11DeviceContext_IASetVertexBuffers(d11.ctx, 0, 1, &d11.vertices,
-         &stride, &offset);
+   ID3D11DeviceContext_IASetVertexBuffers(d11.ctx, 0, 2, buffers,
+         strides, offsets);
    ID3D11DeviceContext_VSSetShader(d11.ctx, d11.vert, NULL, 0);
    ID3D11DeviceContext_VSSetConstantBuffers(d11.ctx, 0, 1, &d11.transform);
    ID3D11DeviceContext_HSSetShader(d11.ctx, NULL, NULL, 0);
@@ -745,7 +762,8 @@ static void d11_draw_pass(const struct render_frame *frame,
       }
       ID3D11DeviceContext_PSSetConstantBuffers(d11.ctx, 2, 1,
             &part->material);
-      ID3D11DeviceContext_Draw(d11.ctx, part->count, part->first);
+      ID3D11DeviceContext_DrawInstanced(d11.ctx, part->count,
+            part->num_instances, part->first, part->first_instance);
    }
 }
 

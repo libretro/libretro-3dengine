@@ -257,10 +257,12 @@ static bool modelviewer_load_scene(void)
       vertices = NULL;
    else
       vertices = scene.max_vertices
-         ? active_renderer->scene_begin(scene.max_vertices) : NULL;
+         ? active_renderer->scene_begin(scene.max_vertices, 1) : NULL;
 
    if (vertices)
    {
+      static const vec3_t once = { 0.0f, 0.0f, 0.0f };
+      memcpy(vertices + scene.max_vertices, once, sizeof(once));
       ret = obj_scene_build(&scene, vertices,
             viewer.walk ? modelviewer_triangle : NULL, NULL);
       ret = active_renderer->scene_end(ret ? &scene : NULL);

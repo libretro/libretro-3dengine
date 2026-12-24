@@ -81,10 +81,14 @@ struct renderer
    void (*destroy)(void);
 
    /* A new scene, replacing the last one: scene_begin lends memory for
-    * the vertices, ideally the GPU's own, and scene_end takes the parsed
+    * the vertices, ideally the GPU's own, with room for num_instances
+    * offsets (vec3_t) right after max_vertices. The first of those has to
+    * be zero, for the parts drawn once. It may fail for more than one: a
+    * GPU need not have instancing. scene_end takes the parsed
     * scene, loads its textures and submits it all. scene_end is called
     * whenever scene_begin succeeded, with NULL to abandon the scene. */
-   struct obj_vertex *(*scene_begin)(unsigned max_vertices);
+   struct obj_vertex *(*scene_begin)(unsigned max_vertices,
+         unsigned num_instances);
    bool (*scene_end)(const struct obj_scene *scene);
 
    /* Draws and calls video_cb. False if there was nothing to show, and
@@ -133,6 +137,11 @@ struct render_material
    float specular[4];
    float params[4];       /* x: specular power, y: alpha */
 };
+
+/* What scene_begin lends, in bytes */
+#define RENDER_SCENE_SIZE(max_vertices, num_instances) \
+   ((size_t)(max_vertices) * sizeof(struct obj_vertex) \
+    + (size_t)(num_instances) * sizeof(vec3_t))
 
 /* clip takes OpenGL clip space to the API's own, NULL for none. */
 void render_fill_transform(struct render_transform *out,

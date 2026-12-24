@@ -30,16 +30,18 @@
 static const char *const gl_mesh_vertex[] = {
    "uniform mat4 uModel;\n",
    "uniform mat4 uMVP;\n",
-   "attribute vec4 aVertex;\n",
+   "attribute vec3 aVertex;\n",
    "attribute vec3 aNormal;\n",
    "attribute vec2 aTex;\n",
+   "attribute vec3 aOffset;\n",
    "varying vec4 vNormal;\n",
    "varying vec2 vTex;\n",
    "varying vec4 vPos;\n",
    "void main() {\n",
-   "  gl_Position = uMVP * aVertex;\n",
+   "  vec4 v = vec4(aVertex + aOffset, 1.0);\n",
+   "  gl_Position = uMVP * v;\n",
    "  vTex = aTex;\n",
-   "  vPos = uModel * aVertex;\n",
+   "  vPos = uModel * v;\n",
    "  vNormal = uModel * vec4(aNormal, 0.0);\n",
    "}"
 };
@@ -142,6 +144,8 @@ struct gl_mesh_part
    GLuint ambient;
    GLint first;
    GLsizei count;
+   size_t instances;     /* where in the buffer, 0 to draw it once */
+   GLsizei num_instances;
 };
 
 static struct
@@ -155,6 +159,7 @@ static struct
    struct gl_upload upload;
    GLuint vbo;
    GLuint white;
+   size_t instances;     /* where in the buffer */
    unsigned num_parts;
    unsigned num_textures;
    bool inited;
@@ -164,7 +169,9 @@ static struct
 static bool gl_mesh_program_new(struct gl_mesh_program *p,
       const char *prefix)
 {
-   static const char *const attribs[] = { "aVertex", "aNormal", "aTex" };
+   static const char *const attribs[] = {
+      "aVertex", "aNormal", "aTex", "aOffset"
+   };
    static const char *const names[GL_MESH_NUM_UNIFORMS] = {
       "uModel", "uMVP", "uLightPos", "uLightAmbient", "uEyePos",
       "uMTLAmbient", "uMTLDiffuse", "uMTLSpecular", "uMTLParams"
@@ -175,7 +182,8 @@ static bool gl_mesh_program_new(struct gl_mesh_program *p,
    fragment[0] = prefix;
    memcpy(&fragment[1], gl_mesh_fragment, sizeof(gl_mesh_fragment));
    if (!(p->prog = gl_program_new(gl_mesh_vertex, ARRAY_SIZE(gl_mesh_vertex),
-               fragment, ARRAY_SIZE(fragment), attribs, 3)))
+               fragment, ARRAY_SIZE(fragment), attribs,
+               ARRAY_SIZE(attribs))))
       return false;
 
    for (i = 0; i < GL_MESH_NUM_UNIFORMS; i++)
@@ -256,14 +264,16 @@ static bool gl_mesh_init(retro_environment_t environ_cb)
    return true;
 }
 
-static struct obj_vertex *gl_mesh_scene_begin(unsigned max_vertices)
+static struct obj_vertex *gl_mesh_scene_begin(unsigned max_vertices,
+      unsigned num_instances)
 {
-   if (!gl_mesh.inited)
+   if (!gl_mesh.inited || (num_instances > 1 && !gl_draw_instanced))
       return NULL;
    gl_mesh_free_scene();
+   gl_mesh.instances = RENDER_SCENE_SIZE(max_vertices, 0);
    return (struct obj_vertex*)gl_upload_begin(&gl_mesh.upload,
          GL_ARRAY_BUFFER, gl_mesh.vbo,
-         (size_t)max_vertices * sizeof(struct obj_vertex));
+         RENDER_SCENE_SIZE(max_vertices, num_instances));
 }
 
 static bool gl_mesh_scene_end(const struct obj_scene *scene)
@@ -314,6 +324,10 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
          ? gl_mesh.textures[ambient] : gl_mesh.white;
       out->first   = part->first;
       out->count   = part->count;
+      if (part->first_instance || part->num_instances != 1)
+         out->instances  = gl_mesh.instances
+            + part->first_instance * sizeof(vec3_t);
+      out->num_instances = part->num_instances;
    }
 
    free(loaded);
@@ -355,7 +369,21 @@ static void gl_mesh_draw(const struct gl_mesh_program *p,
             part->material.specular);
       glUniform2fv(p->uniforms[GL_MESH_MTL_PARAMS], 1,
             part->material.params);
-      glDrawArrays(GL_TRIANGLES, part->first, part->count);
+      if (part->instances)
+      {
+         /* The attribute's value is undefined after this. */
+         glEnableVertexAttribArray(3);
+         glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(vec3_t),
+               (const GLvoid*)part->instances);
+         gl_divisor(3, 1);
+         gl_draw_instanced(GL_TRIANGLES, part->first, part->count,
+               part->num_instances);
+         gl_divisor(3, 0);
+         glDisableVertexAttribArray(3);
+         glVertexAttrib3f(3, 0.0f, 0.0f, 0.0f);
+      }
+      else
+         glDrawArrays(GL_TRIANGLES, part->first, part->count);
    }
 
    if (camera)
@@ -403,6 +431,8 @@ static bool gl_mesh_render(const struct render_frame *frame,
    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE,
          sizeof(struct obj_vertex),
          (const GLvoid*)offsetof(struct obj_vertex, tex));
+
+   glVertexAttrib3f(3, 0.0f, 0.0f, 0.0f);
 
    glUniform3fv(p->uniforms[GL_MESH_LIGHT_POS], 1, frame->light);
    glUniform3fv(p->uniforms[GL_MESH_LIGHT_AMBIENT], 1, frame->ambient);

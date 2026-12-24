@@ -26,7 +26,9 @@ A model's textures can be PNG, JPEG, TGA or DDS files. Faces are drawn as single
 | Direct3D 11 | DXBC, precompiled |
 | Direct3D 12 | DXIL, precompiled |
 
-All content works with all of them. The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. Only the image viewer's camera option needs OpenGL, and asks for it.
+All content works with all of them. The image viewer's cubes are drawn as instances of one cube. An OpenGL driver without instancing (before OpenGL 3.3 or OpenGL ES 3, and without the extensions for it) draws the same from a buffer with every cube in it, which for the largest grid is 2.4 GB instead of 25 MB.
+
+The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. Only the image viewer's camera option needs OpenGL, and asks for it.
 
 ## Controls
 
@@ -69,7 +71,7 @@ All content works with all of them. The core uses the API the frontend prefers, 
 | Option | Applies to |
 | --- | --- |
 | Internal resolution | All |
-| Cube size | Image viewer: the number of cubes along each edge of the grid |
+| Cube size | Image viewer: the number of cubes along each edge of the grid, so 128 is over two million of them |
 | Cube stride | Image viewer: the distance between cubes |
 | Discard hack | Model viewer: cut out texels that are more than half transparent |
 | VR | Scene walker: stereo with head tracking, on a frontend and headset that support it |
@@ -118,6 +120,7 @@ Options for `make`:
 | `program/instancingviewer.c` | Image viewer |
 | `engine/renderer.h` | The interface every renderer implements |
 | `engine/*_renderer.c` | The renderers, one for each API |
+| `engine/shaders/` | Shader sources and what is compiled from them |
 | `engine/obj.c` | The `.obj` and `.mtl` parser |
 | `engine/texture.c` | Image loading, through libretro-common |
 | `helpers/` | Collision detection and location math |

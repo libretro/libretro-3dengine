@@ -60,6 +60,8 @@ struct vkr_part
    VkDescriptorSet set;
    uint32_t first;
    uint32_t count;
+   uint32_t first_instance;
+   uint32_t num_instances;
 };
 
 /* One per sync index of the frontend. The image is only touched again
@@ -124,6 +126,7 @@ static struct
    struct vkr_buffer vertices;
    struct vkr_buffer vertices_staging;
    VkDeviceSize vertices_size;
+   VkDeviceSize instances;      /* where in vertices */
    struct vkr_buffer materials;
    VkDescriptorPool part_pool;
    struct vkr_texture *textures; /* the last one is plain white */
@@ -588,8 +591,8 @@ static bool vkr_init_pipelines(void)
    VkSpecializationMapEntry spec_entry;
    VkSpecializationInfo spec[RENDER_MODE_COUNT];
    int32_t modes[RENDER_MODE_COUNT];
-   VkVertexInputBindingDescription binding;
-   VkVertexInputAttributeDescription attribs[3];
+   VkVertexInputBindingDescription bindings[2];
+   VkVertexInputAttributeDescription attribs[4];
    VkPipelineVertexInputStateCreateInfo input;
    VkPipelineInputAssemblyStateCreateInfo assembly;
    VkPipelineViewportStateCreateInfo viewport;
@@ -606,9 +609,12 @@ static bool vkr_init_pipelines(void)
    vert = vkr_shader_new(mesh_vert_spirv, sizeof(mesh_vert_spirv));
    frag = vkr_shader_new(mesh_frag_spirv, sizeof(mesh_frag_spirv));
 
-   memset(&binding, 0, sizeof(binding));
-   binding.stride    = sizeof(struct obj_vertex);
-   binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+   memset(bindings, 0, sizeof(bindings));
+   bindings[0].stride    = sizeof(struct obj_vertex);
+   bindings[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+   bindings[1].binding   = 1;
+   bindings[1].stride    = sizeof(vec3_t);
+   bindings[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
 
    memset(attribs, 0, sizeof(attribs));
    attribs[0].location = 0;
@@ -620,12 +626,15 @@ static bool vkr_init_pipelines(void)
    attribs[2].location = 2;
    attribs[2].format   = VK_FORMAT_R32G32_SFLOAT;
    attribs[2].offset   = offsetof(struct obj_vertex, tex);
+   attribs[3].location = 3;
+   attribs[3].binding  = 1;
+   attribs[3].format   = VK_FORMAT_R32G32B32_SFLOAT;
 
    memset(&input, 0, sizeof(input));
    input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-   input.vertexBindingDescriptionCount   = 1;
-   input.pVertexBindingDescriptions      = &binding;
-   input.vertexAttributeDescriptionCount = 3;
+   input.vertexBindingDescriptionCount   = 2;
+   input.pVertexBindingDescriptions      = bindings;
+   input.vertexAttributeDescriptionCount = 4;
    input.pVertexAttributeDescriptions    = attribs;
 
    memset(&assembly, 0, sizeof(assembly));
@@ -984,14 +993,16 @@ static void vkr_free_scene(void)
    vkr.num_parts    = 0;
 }
 
-static struct obj_vertex *vkr_scene_begin(unsigned max_vertices)
+static struct obj_vertex *vkr_scene_begin(unsigned max_vertices,
+      unsigned num_instances)
 {
-   VkDeviceSize size = (VkDeviceSize)max_vertices * sizeof(struct obj_vertex);
+   VkDeviceSize size = RENDER_SCENE_SIZE(max_vertices, num_instances);
 
    if (!vkr.inited)
       return NULL;
    vkr_free_scene();
    vkr.vertices_size = size;
+   vkr.instances     = RENDER_SCENE_SIZE(max_vertices, 0);
 
    /* Where the CPU can write to video memory the parser does so. */
    if (vkr_memory_type(~0u, VKR_HOST_MEMORY
@@ -1295,6 +1306,8 @@ static bool vkr_create_parts(const struct obj_scene *scene,
 
       out->first = scene->parts[i].first;
       out->count = scene->parts[i].count;
+      out->first_instance = scene->parts[i].first_instance;
+      out->num_instances  = scene->parts[i].num_instances;
 
       memset(&alloc, 0, sizeof(alloc));
       alloc.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1544,7 +1557,8 @@ static void vkr_record_pass(VkCommandBuffer cmd,
       const struct vkr_part *part = &vkr.parts[i];
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
             vkr.pipe_layout, 1, 1, &part->set, 0, NULL);
-      vkCmdDraw(cmd, part->count, 1, part->first, 0);
+      vkCmdDraw(cmd, part->count, part->num_instances, part->first,
+            part->first_instance);
    }
 }
 
@@ -1555,7 +1569,8 @@ static bool vkr_render(const struct render_frame *frame,
    struct vkr_slot *slot;
    VkRenderPassBeginInfo begin;
    VkClearValue clears[2];
-   VkDeviceSize zero = 0;
+   VkBuffer buffers[2];
+   VkDeviceSize offsets[2];
    const struct retro_hw_render_interface_vulkan *iface = vkr.iface;
 
    if (     !vkr.num_parts || !frame->num_passes
@@ -1601,7 +1616,11 @@ static bool vkr_render(const struct render_frame *frame,
    vkCmdBeginRenderPass(slot->cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
    vkCmdBindPipeline(slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
          vkr.pipelines[frame->mode]);
-   vkCmdBindVertexBuffers(slot->cmd, 0, 1, &vkr.vertices.buf, &zero);
+   buffers[0] = vkr.vertices.buf;
+   buffers[1] = vkr.vertices.buf;
+   offsets[0] = 0;
+   offsets[1] = vkr.instances;
+   vkCmdBindVertexBuffers(slot->cmd, 0, 2, buffers, offsets);
    for (i = 0; i < frame->num_passes; i++)
       vkr_record_pass(slot->cmd, frame, i, (uint32_t)
             ((index * RENDER_MAX_PASSES + i) * vkr.lighting_stride));

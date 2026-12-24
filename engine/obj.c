@@ -472,6 +472,7 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
                part           = &scene->parts[scene->num_parts++];
                part->material = material;
                part->first    = scene->num_vertices;
+               part->num_instances = 1;
             }
 
             vec3_copy(vertex.vert, positions[corner[i]]);

@@ -2,6 +2,7 @@
 layout(location = 0) in vec3 aVertex;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aTex;
+layout(location = 3) in vec3 aOffset; /* the instance's */
 
 /* struct render_transform */
 layout(push_constant) uniform Transform
@@ -16,7 +17,7 @@ layout(location = 2) out vec4 vPos;
 
 void main()
 {
-   vec4 v      = vec4(aVertex, 1.0);
+   vec4 v      = vec4(aVertex + aOffset, 1.0);
    gl_Position = pc.mvp * v;
    vTex        = aTex;
    vPos        = pc.model * v;

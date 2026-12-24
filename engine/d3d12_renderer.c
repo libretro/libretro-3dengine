@@ -105,6 +105,8 @@ struct d12_part
    D3D12_GPU_DESCRIPTOR_HANDLE maps[2];
    UINT first;
    UINT count;
+   UINT first_instance;
+   UINT num_instances;
 };
 
 /* A frame's texture and what draws it, one per sync index */
@@ -165,6 +167,7 @@ static struct
    struct d12_texture *textures; /* the last one is plain white */
    struct d12_part *parts;
    UINT vertices_size;
+   UINT instances;        /* where in vertices */
    unsigned num_textures;
    unsigned num_parts;
    bool nearest;          /* obj_scene.nearest */
@@ -639,14 +642,16 @@ static void d12_free_scene(void)
    d12.num_parts    = 0;
 }
 
-static struct obj_vertex *d12_scene_begin(unsigned max_vertices)
+static struct obj_vertex *d12_scene_begin(unsigned max_vertices,
+      unsigned num_instances)
 {
    void *map = NULL;
 
    if (!d12.inited)
       return NULL;
    d12_free_scene();
-   d12.vertices_size   = max_vertices * sizeof(struct obj_vertex);
+   d12.vertices_size   = (UINT)RENDER_SCENE_SIZE(max_vertices, num_instances);
+   d12.instances       = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
    d12.vertices        = d12_buffer_new(d12.vertices_size, NULL);
    d12.vertices_upload = d12_buffer_new(d12.vertices_size, &map);
    if (d12.vertices && d12.vertices_upload)
@@ -685,6 +690,8 @@ static bool d12_create_parts(const struct obj_scene *scene,
       out->material = address + i * D12_MATERIAL_STRIDE;
       out->first    = part->first;
       out->count    = part->count;
+      out->first_instance = part->first_instance;
+      out->num_instances  = part->num_instances;
    }
    return true;
 }
@@ -838,7 +845,9 @@ static bool d12_init_pipelines(void)
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
       { "TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0,
          offsetof(struct obj_vertex, tex),
-         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+         D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+      { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0,
+         D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 }
    };
    unsigned i;
    D3D12_GRAPHICS_PIPELINE_STATE_DESC mesh;
@@ -1124,8 +1133,8 @@ static void d12_draw_pass(const struct render_frame *frame,
       }
       ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d12.cmd,
             D12_ROOT_MATERIAL, part->material);
-      ID3D12GraphicsCommandList_DrawInstanced(d12.cmd, part->count, 1,
-            part->first, 0);
+      ID3D12GraphicsCommandList_DrawInstanced(d12.cmd, part->count,
+            part->num_instances, part->first, part->first_instance);
    }
 }
 
@@ -1134,7 +1143,7 @@ static bool d12_draw(struct d12_slot *slot, unsigned index,
 {
    unsigned i;
    D3D12_RESOURCE_BARRIER barrier;
-   D3D12_VERTEX_BUFFER_VIEW vertices;
+   D3D12_VERTEX_BUFFER_VIEW views[2];
    D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
 
    if (!d12_begin(slot->allocator))
@@ -1160,10 +1169,13 @@ static bool d12_draw(struct d12_slot *slot, unsigned index,
          d12.mesh_pipelines[frame->mode]);
    ID3D12GraphicsCommandList_IASetPrimitiveTopology(d12.cmd,
          D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   vertices.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(d12.vertices);
-   vertices.SizeInBytes    = d12.vertices_size;
-   vertices.StrideInBytes  = sizeof(struct obj_vertex);
-   ID3D12GraphicsCommandList_IASetVertexBuffers(d12.cmd, 0, 1, &vertices);
+   views[0].BufferLocation = ID3D12Resource_GetGPUVirtualAddress(d12.vertices);
+   views[0].SizeInBytes    = d12.instances;
+   views[0].StrideInBytes  = sizeof(struct obj_vertex);
+   views[1].BufferLocation = views[0].BufferLocation + d12.instances;
+   views[1].SizeInBytes    = d12.vertices_size - d12.instances;
+   views[1].StrideInBytes  = sizeof(vec3_t);
+   ID3D12GraphicsCommandList_IASetVertexBuffers(d12.cmd, 0, 2, views);
 
    for (i = 0; i < frame->num_passes; i++)
       d12_draw_pass(frame, &frame->passes[i],

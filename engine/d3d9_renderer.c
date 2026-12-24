@@ -39,6 +39,8 @@ struct d9_part
    IDirect3DTexture9 *maps[2]; /* borrowed from d9.textures */
    UINT first;
    UINT triangles;
+   UINT instances;     /* where in the buffer, 0 to draw it once */
+   UINT num_instances;
 };
 
 /* A frame's texture, one per sync index */
@@ -58,9 +60,9 @@ static struct
    bool autogen;       /* the driver makes mipmaps */
    bool nearest;       /* obj_scene.nearest */
 
-   IDirect3DVertexShader9 *vert;
+   IDirect3DVertexShader9 *vert[2];      /* 1: for instances */
    IDirect3DPixelShader9 *frag[RENDER_MODE_COUNT];
-   IDirect3DVertexDeclaration9 *decl;
+   IDirect3DVertexDeclaration9 *decl[2];
 
    struct d9_slot slots[D3D_MAX_SLOTS];
    IDirect3DSurface9 *depth;
@@ -69,6 +71,9 @@ static struct
 
    /* The scene */
    IDirect3DVertexBuffer9 *vertices;
+   IDirect3DIndexBuffer9 *indices; /* 0, 1, 2, ...: only indexed
+                                    * vertices can be instanced */
+   UINT instances;     /* where in vertices */
    IDirect3DTexture9 **textures; /* the last one is plain white */
    struct d9_part *parts;
    unsigned num_textures;
@@ -253,6 +258,7 @@ static void d9_free_scene(void)
    for (i = 0; i < d9.num_textures; i++)
       D3D_RELEASE(d9.textures[i]);
    D3D_RELEASE(d9.vertices);
+   D3D_RELEASE(d9.indices);
    free(d9.textures);
    free(d9.parts);
    d9.textures     = NULL;
@@ -262,15 +268,17 @@ static void d9_free_scene(void)
 }
 
 /* Holds the device until d9_scene_end(). */
-static struct obj_vertex *d9_scene_begin(unsigned max_vertices)
+static struct obj_vertex *d9_scene_begin(unsigned max_vertices,
+      unsigned num_instances)
 {
    void *map = NULL;
-   UINT size = max_vertices * sizeof(struct obj_vertex);
+   UINT size = (UINT)RENDER_SCENE_SIZE(max_vertices, num_instances);
 
    if (!d9.inited)
       return NULL;
    d9.iface->lock_context(d9.iface->handle);
    d9_free_scene();
+   d9.instances = (UINT)RENDER_SCENE_SIZE(max_vertices, 0);
 
    if (FAILED(IDirect3DDevice9_CreateVertexBuffer(d9.dev, size,
                D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &d9.vertices, NULL)))
@@ -286,9 +294,29 @@ static struct obj_vertex *d9_scene_begin(unsigned max_vertices)
    return (struct obj_vertex*)map;
 }
 
+/* For parts of up to count vertices */
+static bool d9_create_indices(unsigned count)
+{
+   unsigned i;
+   void *map = NULL;
+
+   if (     count > 0xffff
+         || FAILED(IDirect3DDevice9_CreateIndexBuffer(d9.dev,
+               count * sizeof(uint16_t), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+               D3DPOOL_DEFAULT, &d9.indices, NULL)))
+      return false;
+   if (FAILED(IDirect3DIndexBuffer9_Lock(d9.indices, 0, 0, &map, 0)))
+      return false;
+   for (i = 0; i < count; i++)
+      ((uint16_t*)map)[i] = (uint16_t)i;
+   IDirect3DIndexBuffer9_Unlock(d9.indices);
+   return true;
+}
+
 static bool d9_load_scene(const struct obj_scene *scene, bool *loaded)
 {
    unsigned i, j;
+   unsigned num_indices = 0;
 
    for (i = 0; i < scene->num_textures; i++)
    {
@@ -316,8 +344,15 @@ static bool d9_load_scene(const struct obj_scene *scene, bool *loaded)
          out->maps[j] = d9.textures[maps[j]];
       out->first     = part->first;
       out->triangles = part->count / 3;
+      if (!part->first_instance && part->num_instances == 1)
+         continue;
+      out->instances     = d9.instances
+         + part->first_instance * sizeof(vec3_t);
+      out->num_instances = part->num_instances;
+      if (num_indices < part->count)
+         num_indices     = part->count;
    }
-   return true;
+   return !num_indices || d9_create_indices(num_indices);
 }
 
 static bool d9_scene_end(const struct obj_scene *scene)
@@ -389,9 +424,13 @@ static bool d9_init_shaders(void)
          D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0 },
       { 0, offsetof(struct obj_vertex, tex), D3DDECLTYPE_FLOAT2,
          D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+      { 1, 0, D3DDECLTYPE_FLOAT3,
+         D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 },
       D3DDECL_END()
    };
+   static const D3DVERTEXELEMENT9 end = D3DDECL_END();
    unsigned i;
+   D3DVERTEXELEMENT9 once[ARRAY_SIZE(elements) - 1];
    char source[4096];
    ID3DBlob *code;
    size_t len = 0;
@@ -411,12 +450,18 @@ static bool d9_init_shaders(void)
       len += line;
    }
 
-   if (!(code = d9_compile(source, len, "vs_main", "vs_3_0", "0")))
-      return false;
-   if (FAILED(IDirect3DDevice9_CreateVertexShader(d9.dev,
-               (const DWORD*)code->lpVtbl->GetBufferPointer(code), &d9.vert)))
-      d9.vert = NULL;
-   D3D_RELEASE(code);
+   for (i = 0; i < 2; i++)
+   {
+      if (!(code = d9_compile(source, len, "vs_main", "vs_3_0", modes[i])))
+         return false;
+      if (FAILED(IDirect3DDevice9_CreateVertexShader(d9.dev,
+                  (const DWORD*)code->lpVtbl->GetBufferPointer(code),
+                  &d9.vert[i])))
+         d9.vert[i] = NULL;
+      D3D_RELEASE(code);
+      if (!d9.vert[i])
+         return false;
+   }
 
    for (i = 0; i < RENDER_MODE_COUNT; i++)
    {
@@ -431,8 +476,13 @@ static bool d9_init_shaders(void)
          return false;
    }
 
-   return d9.vert && SUCCEEDED(IDirect3DDevice9_CreateVertexDeclaration(
-            d9.dev, elements, &d9.decl));
+   /* All but the instance's offset */
+   memcpy(once, elements, sizeof(once));
+   once[ARRAY_SIZE(once) - 1] = end;
+   return SUCCEEDED(IDirect3DDevice9_CreateVertexDeclaration(d9.dev, once,
+               &d9.decl[0]))
+      && SUCCEEDED(IDirect3DDevice9_CreateVertexDeclaration(d9.dev, elements,
+               &d9.decl[1]));
 }
 
 /* Whether the driver can make the mipmaps of an A8R8G8B8 texture */
@@ -481,8 +531,11 @@ static void d9_destroy(void)
    for (i = 0; i < RENDER_MODE_COUNT; i++)
       D3D_RELEASE(d9.frag[i]);
    D3D_RELEASE(d9.depth);
-   D3D_RELEASE(d9.vert);
-   D3D_RELEASE(d9.decl);
+   for (i = 0; i < 2; i++)
+   {
+      D3D_RELEASE(d9.vert[i]);
+      D3D_RELEASE(d9.decl[i]);
+   }
    iface->unlock_context(iface->handle);
    memset(&d9, 0, sizeof(d9));
 }
@@ -624,12 +677,36 @@ static void d9_set_state(enum render_mode mode)
       }
    }
 
-   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl);
+   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[0]);
    IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0, 1);
    IDirect3DDevice9_SetStreamSource(d9.dev, 0, d9.vertices, 0,
          sizeof(struct obj_vertex));
-   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert);
+   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[0]);
    IDirect3DDevice9_SetPixelShader(d9.dev, d9.frag[mode]);
+}
+
+static void d9_draw_instances(const struct d9_part *part)
+{
+   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[1]);
+   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[1]);
+   IDirect3DDevice9_SetIndices(d9.dev, d9.indices);
+   IDirect3DDevice9_SetStreamSource(d9.dev, 1, d9.vertices, part->instances,
+         sizeof(vec3_t));
+   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0,
+         D3DSTREAMSOURCE_INDEXEDDATA | part->num_instances);
+   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 1,
+         D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+
+   IDirect3DDevice9_DrawIndexedPrimitive(d9.dev, D3DPT_TRIANGLELIST,
+         part->first, 0, part->triangles * 3, 0, part->triangles);
+
+   /* The frontend does not expect any of it. */
+   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 0, 1);
+   IDirect3DDevice9_SetStreamSourceFreq(d9.dev, 1, 1);
+   IDirect3DDevice9_SetStreamSource(d9.dev, 1, NULL, 0, 0);
+   IDirect3DDevice9_SetIndices(d9.dev, NULL);
+   IDirect3DDevice9_SetVertexShader(d9.dev, d9.vert[0]);
+   IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl[0]);
 }
 
 static void d9_draw_pass(const struct render_frame *frame,
@@ -678,7 +755,9 @@ static void d9_draw_pass(const struct render_frame *frame,
       IDirect3DDevice9_SetPixelShaderConstantF(d9.dev, 3,
             part->material.ambient,
             sizeof(part->material) / (4 * sizeof(float)));
-      if (part->triangles)
+      if (part->instances)
+         d9_draw_instances(part);
+      else if (part->triangles)
          IDirect3DDevice9_DrawPrimitive(d9.dev, D3DPT_TRIANGLELIST,
                part->first, part->triangles);
    }

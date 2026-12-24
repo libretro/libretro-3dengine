@@ -43,6 +43,20 @@ void *gl_upload_begin(struct gl_upload *up, GLenum target, GLuint buffer,
 /* False if the contents were lost. */
 bool gl_upload_end(struct gl_upload *up);
 
+/* NULL without instancing. */
+#if defined(APIENTRY)
+#define GL_COMMON_API APIENTRY
+#elif defined(GL_APIENTRY)
+#define GL_COMMON_API GL_APIENTRY
+#else
+#define GL_COMMON_API
+#endif
+typedef void (GL_COMMON_API *gl_draw_instanced_t)(GLenum mode, GLint first,
+      GLsizei count, GLsizei num_instances);
+typedef void (GL_COMMON_API *gl_divisor_t)(GLuint index, GLuint divisor);
+extern gl_draw_instanced_t gl_draw_instanced;
+extern gl_divisor_t gl_divisor;
+
 /* Compiles and links, the attribute names getting locations 0, 1, ...
  * The sources are arrays of strings. 0 on failure. */
 GLuint gl_program_new(const char *const *vertex, GLsizei num_vertex,

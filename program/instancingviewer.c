@@ -109,25 +109,40 @@ static int cubes_clamp(int val, int limit)
 }
 
 static struct obj_vertex *cubes_put(struct obj_vertex *dst,
-      const struct obj_vertex *src, float x, float y, float z)
+      const struct obj_vertex *src, const vec3_t offset)
 {
    struct obj_vertex v = *src;
-   v.vert[0] += x;
-   v.vert[1] += y;
-   v.vert[2] += z;
+   vec3_add(v.vert, offset);
    memcpy(dst, &v, sizeof(v));
    return dst + 1;
 }
 
-/* Straight into the buffer the GPU reads.
- *
- * Images come bottom row first, the camera's picture top row first. So
+/* Images come bottom row first, the camera's picture top row first. So
  * that both are upright on the cubes the world has Y down with an image
  * and up with the camera, which also turns around the front faces. */
-static void cubes_build(struct obj_vertex *dst, unsigned size)
+static struct obj_vertex *cubes_put_cube(struct obj_vertex *dst,
+      const vec3_t offset)
 {
    static const uint8_t corners[6] = { 0, 1, 2, 3, 2, 1 };
-   unsigned x, y, z, face, i;
+   unsigned face, i;
+
+   for (face = 0; face < 6; face++)
+      for (i = 0; i < 6; i++)
+      {
+         unsigned corner = corners[camera_enable ? 5 - i : i];
+         dst = cubes_put(dst, &cube_vertices[face * 4 + corner], offset);
+      }
+   return dst;
+}
+
+/* Straight into the buffer the GPU reads: one cube and where the
+ * instances of it are, or else every cube. The instances begin with the
+ * one at zero that everything drawn once is. */
+static void cubes_build(struct obj_vertex *dst, vec3_t *instances,
+      unsigned size, bool instanced)
+{
+   static const vec3_t zero = { 0.0f, 0.0f, 0.0f };
+   unsigned x, y, z, i;
    float half = (float)(size / 2);
 
    for (i = 0; i < BACKDROP_VERTS; i++)
@@ -135,35 +150,37 @@ static void cubes_build(struct obj_vertex *dst, unsigned size)
       struct obj_vertex v = backdrop_vertices[i];
       if (camera_enable)
          v.tex[1] = 1.0f - v.tex[1];
-      dst = cubes_put(dst, &v, 0.0f, 0.0f, 0.0f);
+      dst = cubes_put(dst, &v, zero);
    }
+   memcpy(instances++, zero, sizeof(zero));
+   if (instanced)
+      cubes_put_cube(dst, zero);
 
    for (z = 0; z < size; z++)
       for (y = 0; y < size; y++)
          for (x = 0; x < size; x++)
          {
-            float off_x = cubes.stride * ((float)x - half);
-            float off_y = cubes.stride * ((float)y - half);
-            float off_z = cubes.stride * ((float)z - half) - 100.0f;
-
-            for (face = 0; face < 6; face++)
-               for (i = 0; i < 6; i++)
-               {
-                  unsigned corner = corners[camera_enable ? 5 - i : i];
-                  dst = cubes_put(dst, &cube_vertices[face * 4 + corner],
-                        off_x, off_y, off_z);
-               }
+            vec3_t offset;
+            offset[0] = cubes.stride * ((float)x - half);
+            offset[1] = cubes.stride * ((float)y - half);
+            offset[2] = cubes.stride * ((float)z - half) - 100.0f;
+            if (instanced)
+               memcpy(instances++, offset, sizeof(offset));
+            else
+               dst = cubes_put_cube(dst, offset);
          }
 }
 
-static bool cubes_load_size(unsigned size)
+static bool cubes_load_size(unsigned size, bool instanced)
 {
    unsigned i;
    struct obj_scene scene;
    struct obj_texture texture;
    struct obj_part parts[PART_COUNT];
    struct obj_vertex *vertices;
-   unsigned count = size * size * size * CUBE_VERTS;
+   unsigned count         = size * size * size;
+   unsigned num_vertices  = CUBE_VERTS * (instanced ? 1 : count);
+   unsigned num_instances = 1 + (instanced ? count : 0);
 
    memset(&texture, 0, sizeof(texture));
    texture.dir      = "";
@@ -175,6 +192,7 @@ static bool cubes_load_size(unsigned size)
    memset(parts, 0, sizeof(parts));
    for (i = 0; i < PART_COUNT; i++)
    {
+      parts[i].num_instances        = 1;
       parts[i].material.alpha_mod   = 1.0f;
       parts[i].material.diffuse_map = camera_enable ? -1 : 0;
       parts[i].material.ambient_map = -1;
@@ -183,32 +201,40 @@ static bool cubes_load_size(unsigned size)
    m3d_set(parts[PART_BACKDROP].material.ambient, 1.0f, 1.0f, 1.0f);
    parts[PART_BACKDROP].count = BACKDROP_VERTS;
    parts[PART_CUBES].first    = BACKDROP_VERTS;
-   parts[PART_CUBES].count    = count;
+   parts[PART_CUBES].count    = num_vertices;
+   if (instanced)
+   {
+      parts[PART_CUBES].first_instance = 1;
+      parts[PART_CUBES].num_instances  = count;
+   }
 
    memset(&scene, 0, sizeof(scene));
    scene.parts        = parts;
    scene.num_parts    = count ? PART_COUNT : PART_CUBES;
    scene.textures     = &texture;
    scene.num_textures = camera_enable ? 0 : 1;
-   scene.num_vertices = BACKDROP_VERTS + count;
+   scene.num_vertices = BACKDROP_VERTS + num_vertices;
    scene.max_vertices = scene.num_vertices;
    scene.nearest      = true;
 
-   if (!(vertices = active_renderer->scene_begin(scene.max_vertices)))
+   if (!(vertices = active_renderer->scene_begin(scene.max_vertices,
+               num_instances)))
       return false;
-   cubes_build(vertices, size);
+   cubes_build(vertices, (vec3_t*)(vertices + scene.max_vertices), size,
+         instanced);
    return active_renderer->scene_end(&scene);
 }
 
 static void cubes_load(void)
 {
    cubes.update = false;
-   if (cubes_load_size(cubes.size))
+   if (     cubes_load_size(cubes.size, cubes.size != 0)
+         || cubes_load_size(cubes.size, false))
       return;
    if (log_cb)
       log_cb(RETRO_LOG_ERROR, "No memory for %u cubes along an edge.\n",
             cubes.size);
-   cubes_load_size(0);
+   cubes_load_size(0, false);
 }
 
 static void instancingviewer_input(vec3_t look)
