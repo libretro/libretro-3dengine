@@ -81,12 +81,21 @@ static bool obj_next_line(const char **pos, const char *end,
    return false;
 }
 
+/* The first space or tab, NULL if there is none */
+static const char *obj_find_blank(const char *ptr, size_t len)
+{
+   for (; len; len--, ptr++)
+      if (obj_is_blank(*ptr))
+         return ptr;
+   return NULL;
+}
+
 /* Splits a line at its first space: the keyword is returned, the rest
  * stays in line. */
 static struct obj_slice obj_keyword(struct obj_slice *line)
 {
    struct obj_slice key;
-   const char *space = (const char*)memchr(line->ptr, ' ', line->len);
+   const char *space = obj_find_blank(line->ptr, line->len);
 
    key.ptr = line->ptr;
    if (space)
@@ -108,7 +117,7 @@ static bool obj_token(struct obj_slice *line, struct obj_slice *token)
 {
    const char *space;
 
-   while (line->len && *line->ptr == ' ')
+   while (line->len && obj_is_blank(*line->ptr))
    {
       line->ptr++;
       line->len--;
@@ -116,7 +125,7 @@ static bool obj_token(struct obj_slice *line, struct obj_slice *token)
    if (!line->len)
       return false;
 
-   space      = (const char*)memchr(line->ptr, ' ', line->len);
+   space      = obj_find_blank(line->ptr, line->len);
    token->ptr = line->ptr;
    token->len = space ? (size_t)(space - line->ptr) : line->len;
    line->ptr += token->len;
@@ -335,6 +344,12 @@ static void obj_find_material(const struct obj_file *file,
    obj_material_init(mat);
 }
 
+/* A face's next corner */
+static bool obj_face_token(struct obj_slice *line, struct obj_slice *token)
+{
+   return obj_token(line, token) && *token->ptr != '#';
+}
+
 /* ---- scene ---------------------------------------------------------- */
 
 bool obj_scene_open(struct obj_scene *scene, const char *path)
@@ -368,9 +383,11 @@ bool obj_scene_open(struct obj_scene *scene, const char *path)
          scene->num_normals++;
       else if (obj_slice_is(&key, "f"))
       {
-         unsigned i;
-         for (i = 0; i < 3 && obj_token(&line, &token); i++)
-            scene->max_vertices++;
+         unsigned corners = 0;
+         while (obj_face_token(&line, &token))
+            corners++;
+         if (corners > 2)
+            scene->max_vertices += (corners - 2) * 3;
       }
       else if (obj_slice_is(&key, "usemtl") || obj_slice_is(&key, "texture"))
          max_parts++;
@@ -411,6 +428,69 @@ static size_t obj_index(const char **pos, const char *end, unsigned count)
    return index > 0 && index <= (long)count ? (size_t)index : 0;
 }
 
+/* Vertex, Vertex/Texcoord, Vertex//Normal or Vertex/Texcoord/Normal. False
+ * if there is no normal. */
+static bool obj_corner(const struct obj_slice *token,
+      vec3_t *positions, vec3_t *normals, const float *texcoords,
+      unsigned nv, unsigned nn, unsigned nt, struct obj_vertex *out)
+{
+   const char *ptr    = token->ptr;
+   const char *finish = token->ptr + token->len;
+   size_t vert        = obj_index(&ptr, finish, nv);
+   size_t tex         = 0;
+   size_t normal      = 0;
+
+   if (ptr < finish && *ptr == '/')
+   {
+      ptr++;
+      tex = obj_index(&ptr, finish, nt);
+      if (ptr < finish && *ptr == '/')
+      {
+         ptr++;
+         normal = obj_index(&ptr, finish, nn);
+      }
+   }
+
+   vec3_copy(out->vert, positions[vert]);
+   vec3_copy(out->normal, normals[normal]);
+   out->tex[0] = texcoords[tex * 2 + 0];
+   out->tex[1] = texcoords[tex * 2 + 1];
+   return normal != 0;
+}
+
+/* Corners without a normal get the triangle's own. */
+static void obj_put_triangle(struct obj_vertex *dst,
+      const struct obj_vertex *corners, const bool *lit)
+{
+   unsigned i;
+   vec3_t face = { 0.0f, 0.0f, 0.0f };
+
+   if (!lit[0] || !lit[1] || !lit[2])
+   {
+      vec3_t ab, ac;
+      vec3_copy(ab, corners[1].vert);
+      vec3_subtract(ab, corners[0].vert);
+      vec3_copy(ac, corners[2].vert);
+      vec3_subtract(ac, corners[0].vert);
+      vec3_cross(face, ab, ac);
+      /* Nothing is seen of one without an area. */
+      if (vec3_dot(face, face) > 0.0f)
+      {
+         vec3_normalize(face);
+      }
+   }
+
+   for (i = 0; i < 3; i++)
+   {
+      struct obj_vertex vertex = corners[i];
+      if (!lit[i])
+      {
+         vec3_copy(vertex.normal, face);
+      }
+      memcpy(&dst[i], &vertex, sizeof(vertex));
+   }
+}
+
 bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
       obj_triangle_t triangle, void *userdata)
 {
@@ -443,29 +523,20 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
          obj_floats(line, &texcoords[++nt * 2], 2);
       else if (obj_slice_is(&key, "f"))
       {
-         size_t corner[3];
+         /* As a fan around the first corner: its first, last and next
+          * one */
+         struct obj_vertex fan[3];
+         bool lit[3];
+         unsigned corners = 0;
 
-         for (i = 0; i < 3 && obj_token(&line, &token); i++)
+         while (obj_face_token(&line, &token))
          {
-            struct obj_vertex vertex;
-            size_t normal      = 0;
-            size_t tex         = 0;
-            const char *ptr    = token.ptr;
-            const char *finish = token.ptr + token.len;
+            unsigned slot = corners < 2 ? corners : 2;
 
-            /* Vertex, Vertex/Texcoord, Vertex//Normal or
-             * Vertex/Texcoord/Normal */
-            corner[i] = obj_index(&ptr, finish, nv);
-            if (ptr < finish && *ptr == '/')
-            {
-               ptr++;
-               tex = obj_index(&ptr, finish, nt);
-               if (ptr < finish && *ptr == '/')
-               {
-                  ptr++;
-                  normal = obj_index(&ptr, finish, nn);
-               }
-            }
+            lit[slot] = obj_corner(&token, positions, normals, texcoords,
+                  nv, nn, nt, &fan[slot]);
+            if (++corners < 3)
+               continue;
 
             if (!part)
             {
@@ -474,18 +545,15 @@ bool obj_scene_build(struct obj_scene *scene, struct obj_vertex *dst,
                part->first    = scene->num_vertices;
                part->num_instances = 1;
             }
+            obj_put_triangle(&dst[scene->num_vertices], fan, lit);
+            scene->num_vertices += 3;
+            part->count         += 3;
+            if (triangle)
+               triangle(userdata, fan[0].vert, fan[1].vert, fan[2].vert);
 
-            vec3_copy(vertex.vert, positions[corner[i]]);
-            vec3_copy(vertex.normal, normals[normal]);
-            vertex.tex[0] = texcoords[tex * 2 + 0];
-            vertex.tex[1] = texcoords[tex * 2 + 1];
-            memcpy(&dst[scene->num_vertices++], &vertex, sizeof(vertex));
-            part->count++;
+            fan[1] = fan[2];
+            lit[1] = lit[2];
          }
-
-         if (triangle && i == 3)
-            triangle(userdata, positions[corner[0]],
-                  positions[corner[1]], positions[corner[2]]);
       }
       /* Not standard OBJ, but do it like this for simplicity ... */
       else if (obj_slice_is(&key, "texture"))
