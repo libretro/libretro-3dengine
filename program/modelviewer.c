@@ -361,6 +361,8 @@ static void modelviewer_vr_passes(struct render_frame *frame)
       pass->x      = i * vr_eye_width;
       pass->width  = vr_eye_width;
       pass->height = vr_eye_height;
+      pass->first_part = 0;
+      pass->num_parts  = RENDER_ALL_PARTS;
    }
    frame->num_passes = 2;
 }
@@ -386,6 +388,7 @@ static void modelviewer_run(void)
    input_adjust_lighting(viewer.light, viewer.ambient);
 
    frame.model  = viewer.model;
+   frame.camera = false;
    frame.width  = vr ? vr_eye_width * 2 : engine_width;
    frame.height = vr ? vr_eye_height    : engine_height;
    vec3_copy(frame.light, viewer.light);
@@ -408,6 +411,8 @@ static void modelviewer_run(void)
       pass->x          = 0;
       pass->width      = frame.width;
       pass->height     = frame.height;
+      pass->first_part = 0;
+      pass->num_parts  = RENDER_ALL_PARTS;
       frame.num_passes = 1;
    }
 

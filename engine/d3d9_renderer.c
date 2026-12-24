@@ -56,6 +56,7 @@ static struct
    D3DCAPS9 caps;
    bool inited;
    bool autogen;       /* the driver makes mipmaps */
+   bool nearest;       /* obj_scene.nearest */
 
    IDirect3DVertexShader9 *vert;
    IDirect3DPixelShader9 *frag[RENDER_MODE_COUNT];
@@ -121,14 +122,15 @@ static uint8_t *d9_upload_begin(void *userdata, unsigned width,
 static IDirect3DTexture9 *d9_upload_end(struct d9_upload *up, bool loaded)
 {
    IDirect3DTexture9 *tex = NULL;
+   bool mipmap            = d9.autogen && !d9.nearest;
 
    if (up->locked)
       IDirect3DTexture9_UnlockRect(up->sys, 0);
    if (loaded && up->sys)
    {
       if (FAILED(IDirect3DDevice9_CreateTexture(d9.dev, up->width, up->height,
-                  d9.autogen ? 0 : 1,
-                  d9.autogen ? D3DUSAGE_AUTOGENMIPMAP : 0,
+                  mipmap ? 0 : 1,
+                  mipmap ? D3DUSAGE_AUTOGENMIPMAP : 0,
                   D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)))
          tex = NULL;
       else if (FAILED(IDirect3DDevice9_UpdateTexture(d9.dev,
@@ -214,7 +216,7 @@ static IDirect3DTexture9 *d9_texture_load(const char *path)
    memset(&sink, 0, sizeof(sink));
    sink.begin           = d9_upload_begin;
    sink.userdata        = &up;
-   sink.mipmap          = d9.autogen;
+   sink.mipmap          = d9.autogen && !d9.nearest;
    sink.want_compressed = true;
 
    result = texture_load(path, &sink, &img);
@@ -336,6 +338,7 @@ static bool d9_scene_end(const struct obj_scene *scene)
    if (loaded && d9.textures && d9.parts)
    {
       d9.num_textures = scene->num_textures + 1;
+      d9.nearest      = scene->nearest;
       ret             = d9_load_scene(scene, loaded);
    }
    free(loaded);
@@ -378,7 +381,7 @@ static ID3DBlob *d9_compile(const char *source, size_t len,
 
 static bool d9_init_shaders(void)
 {
-   static const char *const modes[RENDER_MODE_COUNT] = { "0", "1", "2" };
+   static const char *const modes[RENDER_MODE_COUNT] = { "0", "1", "2", "3" };
    static const D3DVERTEXELEMENT9 elements[] = {
       { 0, offsetof(struct obj_vertex, vert), D3DDECLTYPE_FLOAT3,
          D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
@@ -610,6 +613,15 @@ static void d9_set_state(enum render_mode mode)
                sampler_states[i].value);
       IDirect3DDevice9_SetSamplerState(d9.dev, j, D3DSAMP_MAXANISOTROPY,
             d9.caps.MaxAnisotropy);
+      if (d9.nearest)
+      {
+         IDirect3DDevice9_SetSamplerState(d9.dev, j, D3DSAMP_MINFILTER,
+               D3DTEXF_POINT);
+         IDirect3DDevice9_SetSamplerState(d9.dev, j, D3DSAMP_MAGFILTER,
+               D3DTEXF_POINT);
+         IDirect3DDevice9_SetSamplerState(d9.dev, j, D3DSAMP_MIPFILTER,
+               D3DTEXF_NONE);
+      }
    }
 
    IDirect3DDevice9_SetVertexDeclaration(d9.dev, d9.decl);
@@ -624,6 +636,7 @@ static void d9_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i, j;
+   unsigned end = render_end_part(pass, d9.num_parts);
    D3DVIEWPORT9 viewport;
    math_matrix_4x4 clip;
    struct render_transform transform;
@@ -651,7 +664,7 @@ static void d9_draw_pass(const struct render_frame *frame,
    IDirect3DDevice9_SetPixelShaderConstantF(d9.dev, 0,
          lighting.light, sizeof(lighting) / (4 * sizeof(float)));
 
-   for (i = 0; i < d9.num_parts; i++)
+   for (i = pass->first_part; i < end; i++)
    {
       const struct d9_part *part = &d9.parts[i];
       for (j = 0; j < 2; j++)

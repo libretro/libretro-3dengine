@@ -22,7 +22,7 @@
 #include <boolean.h>
 #include <glsym/glsym.h>
 
-/* What the model viewer's OpenGL renderer and the cube viewer share. */
+/* Programs, buffers and textures for the OpenGL renderer. */
 
 /* Loads the entry points and asks what the driver can do. */
 void gl_common_init(void);

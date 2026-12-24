@@ -15,124 +15,74 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <compat/strl.h>
 #include <retro_miscellaneous.h>
-#include <glsym/glsym.h>
 
 #include "../program.h"
-#include "../engine/gl_common.h"
 #include "../engine/math3d.h"
 #include "../engine/obj.h"
+#include "../engine/renderer.h"
 
-#define CUBE_VERTS 36
+/* An image, on a grid of cubes and behind them. The scene is made here
+ * and drawn by the renderers of the model viewer. */
 
-static const char *const cube_vertex_shader[] = {
-   "uniform mat4 uVP;\n",
-   "attribute vec3 aVertex;\n",
-   "attribute vec3 aNormal;\n",
-   "attribute vec2 aTexCoord;\n",
-   "varying vec3 normal;\n",
-   "varying vec3 model_pos;\n",
-   "varying vec2 tex_coord;\n",
-   "void main() {\n",
-   "  model_pos = aVertex;\n",
-   "  gl_Position = uVP * vec4(aVertex, 1.0);\n",
-   "  normal = aNormal;\n",
-   "  tex_coord = vec2(1.0 - aTexCoord.x, aTexCoord.y);\n",
-   "}"
+#define CUBE_VERTS     36
+#define BACKDROP_VERTS 6
+
+enum
+{
+   PART_BACKDROP = 0,
+   PART_CUBES,
+   PART_COUNT
 };
 
-#ifdef ANDROID
-#define CUBE_SAMPLER_EXTENSION \
-   "#extension GL_OES_EGL_image_external : require\n"
-#define CUBE_SAMPLER "samplerExternalOES"
-#else
-#define CUBE_SAMPLER_EXTENSION "\n"
-#define CUBE_SAMPLER "sampler2D"
-#endif
-
-static const char *const cube_fragment_shader[] = {
-   CUBE_SAMPLER_EXTENSION,
-   "#ifdef GL_ES\n",
-   "precision mediump float;\n",
-   "#endif\n",
-   "varying vec3 normal;\n",
-   "varying vec3 model_pos;\n",
-   "varying vec2 tex_coord;\n",
-   "uniform vec3 light_pos;\n",
-   "uniform vec4 ambient_light;\n",
-   "uniform " CUBE_SAMPLER " uTexture;\n",
-   "void main() {\n",
-   "  vec3 diff = light_pos - model_pos;\n",
-   "  float dist_mod = 100.0 * inversesqrt(dot(diff, diff));\n",
-   "  gl_FragColor = texture2D(uTexture, tex_coord) * (ambient_light + dist_mod * smoothstep(0.0, 1.0, dot(normalize(diff), normal)));\n",
-   "}"
-};
-
-static const char *const background_vertex_shader[] = {
-   "attribute vec2 VertexCoord;\n",
-   "attribute vec2 TexCoord;\n",
-   "varying vec2 tex_coord;\n",
-   "void main() {\n",
-   "   gl_Position = vec4(VertexCoord, 1.0, 1.0);\n",
-   "   tex_coord = TexCoord;\n",
-   "}"
-};
-
-static const char *const background_fragment_shader[] = {
-   CUBE_SAMPLER_EXTENSION,
-   "#ifdef GL_ES\n",
-   "precision mediump float;\n",
-   "#endif\n",
-   "uniform " CUBE_SAMPLER " uTexture;\n",
-   "varying vec2 tex_coord;\n",
-   "void main() {\n",
-   "   gl_FragColor = texture2D(uTexture, tex_coord);\n",
-   "}"
-};
-
-static const GLfloat background_data[] = {
-   /* vertex, tex */
-   -1, -1, 0, 0,
-    1, -1, 1, 0,
-   -1,  1, 0, 1,
-    1,  1, 1, 1
-};
-
+/* The texture is seen the right way around from outside. */
 static const struct obj_vertex cube_vertices[] = {
-   { { -1, -1, -1 }, { 0, 0, -1 }, { 0, 1 } }, /* Front */
-   { {  1, -1, -1 }, { 0, 0, -1 }, { 1, 1 } },
-   { { -1,  1, -1 }, { 0, 0, -1 }, { 0, 0 } },
-   { {  1,  1, -1 }, { 0, 0, -1 }, { 1, 0 } },
+   { { -1, -1, -1 }, { 0, 0, -1 }, { 1, 1 } }, /* Front */
+   { {  1, -1, -1 }, { 0, 0, -1 }, { 0, 1 } },
+   { { -1,  1, -1 }, { 0, 0, -1 }, { 1, 0 } },
+   { {  1,  1, -1 }, { 0, 0, -1 }, { 0, 0 } },
 
-   { {  1, -1,  1 }, { 0, 0,  1 }, { 0, 1 } }, /* Back */
-   { { -1, -1,  1 }, { 0, 0,  1 }, { 1, 1 } },
-   { {  1,  1,  1 }, { 0, 0,  1 }, { 0, 0 } },
-   { { -1,  1,  1 }, { 0, 0,  1 }, { 1, 0 } },
+   { {  1, -1,  1 }, { 0, 0,  1 }, { 1, 1 } }, /* Back */
+   { { -1, -1,  1 }, { 0, 0,  1 }, { 0, 1 } },
+   { {  1,  1,  1 }, { 0, 0,  1 }, { 1, 0 } },
+   { { -1,  1,  1 }, { 0, 0,  1 }, { 0, 0 } },
 
-   { { -1, -1,  1 }, { -1, 0, 0 }, { 0, 1 } }, /* Left */
-   { { -1, -1, -1 }, { -1, 0, 0 }, { 1, 1 } },
-   { { -1,  1,  1 }, { -1, 0, 0 }, { 0, 0 } },
-   { { -1,  1, -1 }, { -1, 0, 0 }, { 1, 0 } },
+   { { -1, -1,  1 }, { -1, 0, 0 }, { 1, 1 } }, /* Left */
+   { { -1, -1, -1 }, { -1, 0, 0 }, { 0, 1 } },
+   { { -1,  1,  1 }, { -1, 0, 0 }, { 1, 0 } },
+   { { -1,  1, -1 }, { -1, 0, 0 }, { 0, 0 } },
 
-   { { 1, -1, -1 }, { 1, 0, 0 }, { 0, 1 } }, /* Right */
-   { { 1, -1,  1 }, { 1, 0, 0 }, { 1, 1 } },
-   { { 1,  1, -1 }, { 1, 0, 0 }, { 0, 0 } },
-   { { 1,  1,  1 }, { 1, 0, 0 }, { 1, 0 } },
+   { { 1, -1, -1 }, { 1, 0, 0 }, { 1, 1 } }, /* Right */
+   { { 1, -1,  1 }, { 1, 0, 0 }, { 0, 1 } },
+   { { 1,  1, -1 }, { 1, 0, 0 }, { 1, 0 } },
+   { { 1,  1,  1 }, { 1, 0, 0 }, { 0, 0 } },
 
-   { { -1,  1, -1 }, { 0, 1, 0 }, { 0, 1 } }, /* Top */
-   { {  1,  1, -1 }, { 0, 1, 0 }, { 1, 1 } },
-   { { -1,  1,  1 }, { 0, 1, 0 }, { 0, 0 } },
-   { {  1,  1,  1 }, { 0, 1, 0 }, { 1, 0 } },
+   { { -1,  1, -1 }, { 0, 1, 0 }, { 1, 1 } }, /* Top */
+   { {  1,  1, -1 }, { 0, 1, 0 }, { 0, 1 } },
+   { { -1,  1,  1 }, { 0, 1, 0 }, { 1, 0 } },
+   { {  1,  1,  1 }, { 0, 1, 0 }, { 0, 0 } },
 
-   { { -1, -1,  1 }, { 0, -1, 0 }, { 0, 1 } }, /* Bottom */
-   { {  1, -1,  1 }, { 0, -1, 0 }, { 1, 1 } },
-   { { -1, -1, -1 }, { 0, -1, 0 }, { 0, 0 } },
-   { {  1, -1, -1 }, { 0, -1, 0 }, { 1, 0 } }
+   { { -1, -1,  1 }, { 0, -1, 0 }, { 1, 1 } }, /* Bottom */
+   { {  1, -1,  1 }, { 0, -1, 0 }, { 0, 1 } },
+   { { -1, -1, -1 }, { 0, -1, 0 }, { 1, 0 } },
+   { {  1, -1, -1 }, { 0, -1, 0 }, { 0, 0 } }
+};
+
+/* In clip space, just before the far plane: a 16-bit depth buffer has to
+ * tell it from what it is cleared to. */
+#define BACKDROP_DEPTH 0.9999f
+
+static const struct obj_vertex backdrop_vertices[BACKDROP_VERTS] = {
+   { { -1, -1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 0, 0 } },
+   { {  1, -1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 1, 0 } },
+   { { -1,  1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 0, 1 } },
+   { {  1,  1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 1, 1 } },
+   { { -1,  1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 0, 1 } },
+   { {  1, -1, BACKDROP_DEPTH }, { 0, 0, 1 }, { 1, 0 } }
 };
 
 static struct
@@ -147,17 +97,7 @@ static struct
    float camera_rot_x;
    float camera_rot_y;
 
-   /* The context's */
-   GLuint prog;
-   GLuint background_prog;
-   GLuint vbo;
-   GLuint background_vbo;
-   GLuint texture;
-   GLint uniform_vp;
-   GLint uniform_light;
-   GLint uniform_ambient;
-   GLsizei num_vertices;
-   bool ready;
+   bool ready;          /* there is a renderer */
    bool update;         /* the cubes changed */
 } cubes;
 
@@ -168,48 +108,107 @@ static int cubes_clamp(int val, int limit)
    return val < -limit ? -limit : val;
 }
 
-/* Straight into the buffer the GPU reads */
-static void cubes_build(void)
+static struct obj_vertex *cubes_put(struct obj_vertex *dst,
+      const struct obj_vertex *src, float x, float y, float z)
 {
+   struct obj_vertex v = *src;
+   v.vert[0] += x;
+   v.vert[1] += y;
+   v.vert[2] += z;
+   memcpy(dst, &v, sizeof(v));
+   return dst + 1;
+}
+
+/* Straight into the buffer the GPU reads.
+ *
+ * Images come bottom row first, the camera's picture top row first. So
+ * that both are upright on the cubes the world has Y down with an image
+ * and up with the camera, which also turns around the front faces. */
+static void cubes_build(struct obj_vertex *dst, unsigned size)
+{
+   static const uint8_t corners[6] = { 0, 1, 2, 3, 2, 1 };
    unsigned x, y, z, face, i;
-   struct gl_upload up;
-   struct obj_vertex *dst;
-   float half   = (float)(cubes.size / 2);
-   size_t count = (size_t)cubes.size * cubes.size * cubes.size * CUBE_VERTS;
+   float half = (float)(size / 2);
 
-   cubes.update       = false;
-   cubes.num_vertices = 0;
-   if (!count)
-      return;
-
-   if ((dst = (struct obj_vertex*)gl_upload_begin(&up, GL_ARRAY_BUFFER,
-               cubes.vbo, count * sizeof(*dst))))
+   for (i = 0; i < BACKDROP_VERTS; i++)
    {
-      for (z = 0; z < cubes.size; z++)
-         for (y = 0; y < cubes.size; y++)
-            for (x = 0; x < cubes.size; x++)
-            {
-               float off_x = cubes.stride * ((float)x - half);
-               float off_y = cubes.stride * ((float)y - half);
-               float off_z = cubes.stride * ((float)z - half) - 100.0f;
-
-               for (face = 0; face < 6; face++)
-               {
-                  static const uint8_t corners[6] = { 0, 1, 2, 3, 2, 1 };
-                  for (i = 0; i < 6; i++)
-                  {
-                     struct obj_vertex v = cube_vertices[face * 4 + corners[i]];
-                     v.vert[0] += off_x;
-                     v.vert[1] += off_y;
-                     v.vert[2] += off_z;
-                     memcpy(dst++, &v, sizeof(v));
-                  }
-               }
-            }
+      struct obj_vertex v = backdrop_vertices[i];
+      if (camera_enable)
+         v.tex[1] = 1.0f - v.tex[1];
+      dst = cubes_put(dst, &v, 0.0f, 0.0f, 0.0f);
    }
-   if (gl_upload_end(&up))
-      cubes.num_vertices = (GLsizei)count;
-   glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+   for (z = 0; z < size; z++)
+      for (y = 0; y < size; y++)
+         for (x = 0; x < size; x++)
+         {
+            float off_x = cubes.stride * ((float)x - half);
+            float off_y = cubes.stride * ((float)y - half);
+            float off_z = cubes.stride * ((float)z - half) - 100.0f;
+
+            for (face = 0; face < 6; face++)
+               for (i = 0; i < 6; i++)
+               {
+                  unsigned corner = corners[camera_enable ? 5 - i : i];
+                  dst = cubes_put(dst, &cube_vertices[face * 4 + corner],
+                        off_x, off_y, off_z);
+               }
+         }
+}
+
+static bool cubes_load_size(unsigned size)
+{
+   unsigned i;
+   struct obj_scene scene;
+   struct obj_texture texture;
+   struct obj_part parts[PART_COUNT];
+   struct obj_vertex *vertices;
+   unsigned count = size * size * size * CUBE_VERTS;
+
+   memset(&texture, 0, sizeof(texture));
+   texture.dir      = "";
+   texture.name     = cubes.path;
+   texture.name_len = strlen(cubes.path);
+   texture.suffix   = "";
+   texture.used     = true;
+
+   memset(parts, 0, sizeof(parts));
+   for (i = 0; i < PART_COUNT; i++)
+   {
+      parts[i].material.alpha_mod   = 1.0f;
+      parts[i].material.diffuse_map = camera_enable ? -1 : 0;
+      parts[i].material.ambient_map = -1;
+   }
+   /* Not lit */
+   m3d_set(parts[PART_BACKDROP].material.ambient, 1.0f, 1.0f, 1.0f);
+   parts[PART_BACKDROP].count = BACKDROP_VERTS;
+   parts[PART_CUBES].first    = BACKDROP_VERTS;
+   parts[PART_CUBES].count    = count;
+
+   memset(&scene, 0, sizeof(scene));
+   scene.parts        = parts;
+   scene.num_parts    = count ? PART_COUNT : PART_CUBES;
+   scene.textures     = &texture;
+   scene.num_textures = camera_enable ? 0 : 1;
+   scene.num_vertices = BACKDROP_VERTS + count;
+   scene.max_vertices = scene.num_vertices;
+   scene.nearest      = true;
+
+   if (!(vertices = active_renderer->scene_begin(scene.max_vertices)))
+      return false;
+   cubes_build(vertices, size);
+   return active_renderer->scene_end(&scene);
+}
+
+static void cubes_load(void)
+{
+   cubes.update = false;
+   if (cubes_load_size(cubes.size))
+      return;
+   if (log_cb)
+      log_cb(RETRO_LOG_ERROR, "No memory for %u cubes along an edge.\n",
+            cubes.size);
+   cubes_load_size(0);
 }
 
 static void instancingviewer_input(vec3_t look)
@@ -272,66 +271,18 @@ static void instancingviewer_input(vec3_t look)
 
 static void instancingviewer_context_destroy(void)
 {
-   if (cubes.prog)
-      glDeleteProgram(cubes.prog);
-   if (cubes.background_prog)
-      glDeleteProgram(cubes.background_prog);
-   if (cubes.vbo)
-      glDeleteBuffers(1, &cubes.vbo);
-   if (cubes.background_vbo)
-      glDeleteBuffers(1, &cubes.background_vbo);
-   if (cubes.texture)
-      glDeleteTextures(1, &cubes.texture);
-   cubes.prog            = 0;
-   cubes.background_prog = 0;
-   cubes.vbo             = 0;
-   cubes.background_vbo  = 0;
-   cubes.texture         = 0;
-   cubes.ready           = false;
+   cubes.ready = false;
+   active_renderer->destroy();
 }
 
 static void instancingviewer_context_reset(void)
 {
-   static const char *const attribs[] = { "aVertex", "aNormal", "aTexCoord" };
-   static const char *const background_attribs[] = {
-      "VertexCoord", "TexCoord"
-   };
-
-   gl_common_init();
-
-   glGenBuffers(1, &cubes.vbo);
-   glGenBuffers(1, &cubes.background_vbo);
-   glBindBuffer(GL_ARRAY_BUFFER, cubes.background_vbo);
-   glBufferData(GL_ARRAY_BUFFER, sizeof(background_data), background_data,
-         GL_STATIC_DRAW);
-   glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-   cubes.prog            = gl_program_new(
-         cube_vertex_shader, ARRAY_SIZE(cube_vertex_shader),
-         cube_fragment_shader, ARRAY_SIZE(cube_fragment_shader),
-         attribs, ARRAY_SIZE(attribs));
-   cubes.background_prog = gl_program_new(
-         background_vertex_shader, ARRAY_SIZE(background_vertex_shader),
-         background_fragment_shader, ARRAY_SIZE(background_fragment_shader),
-         background_attribs, ARRAY_SIZE(background_attribs));
-   cubes.texture         = camera_enable
-      ? 0 : gl_texture_load(cubes.path, false);
-   cubes.ready           = cubes.prog && cubes.background_prog;
-   cubes.update          = true;
-
+   cubes.ready = active_renderer->init(environ_cb);
    if (cubes.ready)
-   {
-      /* Kept by the programs */
-      glUseProgram(cubes.background_prog);
-      glUniform1i(glGetUniformLocation(cubes.background_prog, "uTexture"), 0);
-      glUseProgram(cubes.prog);
-      glUniform1i(glGetUniformLocation(cubes.prog, "uTexture"), 0);
-      glUseProgram(0);
-      cubes.uniform_vp      = glGetUniformLocation(cubes.prog, "uVP");
-      cubes.uniform_light   = glGetUniformLocation(cubes.prog, "light_pos");
-      cubes.uniform_ambient = glGetUniformLocation(cubes.prog,
-            "ambient_light");
-   }
+      cubes_load();
+   else if (log_cb)
+      log_cb(RETRO_LOG_ERROR, "%s renderer init failed.\n",
+            active_renderer->ident);
 }
 
 static void instancingviewer_update_variables(retro_environment_t environ_cb)
@@ -357,94 +308,56 @@ static void instancingviewer_update_variables(retro_environment_t environ_cb)
    }
 }
 
-static void instancingviewer_draw_background(void)
-{
-   glUseProgram(cubes.background_prog);
-   glDisable(GL_DEPTH_TEST);
-
-   glBindBuffer(GL_ARRAY_BUFFER, cubes.background_vbo);
-   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GLfloat) * 4,
-         (const GLvoid*)0);
-   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GLfloat) * 4,
-         (const GLvoid*)(sizeof(GLfloat) * 2));
-   glEnableVertexAttribArray(0);
-   glEnableVertexAttribArray(1);
-   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-}
-
-static void instancingviewer_draw_cubes(const vec3_t look)
-{
-   static const vec3_t up = { 0.0f, 1.0f, 0.0f };
-   vec3_t center;
-   float ambient[4];
-   math_matrix_4x4 vp, view, flip;
-
-   vec3_copy(center, cubes.player_pos);
-   vec3_add(center, look);
-   matrix_4x4_lookat(view, cubes.player_pos, center, up);
-   matrix_4x4_projection(vp, M3D_RADIANS(45.0f), 640.0f / 480.0f,
-         5.0f, 500.0f);
-   matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
-   m3d_mul(&vp, &flip, &vp);
-   m3d_mul(&vp, &vp, &view);
-
-   vec3_copy(ambient, cubes.ambient);
-   ambient[3] = 1.0f;
-
-   glUseProgram(cubes.prog);
-   glEnable(GL_DEPTH_TEST);
-   glUniform3fv(cubes.uniform_light, 1, cubes.light);
-   glUniform4fv(cubes.uniform_ambient, 1, ambient);
-   glUniformMatrix4fv(cubes.uniform_vp, 1, GL_FALSE, vp.data);
-
-   glBindBuffer(GL_ARRAY_BUFFER, cubes.vbo);
-   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(struct obj_vertex),
-         (const GLvoid*)offsetof(struct obj_vertex, vert));
-   glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(struct obj_vertex),
-         (const GLvoid*)offsetof(struct obj_vertex, normal));
-   glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(struct obj_vertex),
-         (const GLvoid*)offsetof(struct obj_vertex, tex));
-   glEnableVertexAttribArray(2);
-   glDrawArrays(GL_TRIANGLES, 0, cubes.num_vertices);
-   glDisableVertexAttribArray(2);
-}
-
 static void instancingviewer_run(void)
 {
-   vec3_t look;
-   GLenum target  = camera_enable ? camera_texture_target : GL_TEXTURE_2D;
-   GLuint texture = camera_enable ? camera_texture : cubes.texture;
+   static const vec3_t up = { 0.0f, 1.0f, 0.0f };
+   unsigned i;
+   vec3_t look, center;
+   math_matrix_4x4 flip;
+   struct render_frame frame;
 
    input_poll_cb();
    instancingviewer_input(look);
 
-   if (!cubes.ready)
+   if (cubes.ready && cubes.update)
+      cubes_load();
+
+   matrix_4x4_identity(frame.model);
+   vec3_copy(frame.light, cubes.light);
+   vec3_copy(frame.ambient, cubes.ambient);
+   frame.mode       = RENDER_MODE_IMAGE;
+   frame.camera     = camera_enable;
+   frame.width      = engine_width;
+   frame.height     = engine_height;
+   frame.num_passes = PART_COUNT;
+
+   /* The backdrop goes last, where no cube is. */
+   for (i = 0; i < PART_COUNT; i++)
    {
-      video_cb(NULL, engine_width, engine_height, 0);
-      return;
+      struct render_pass *pass = &frame.passes[i];
+      vec3_copy(pass->eye_pos, cubes.player_pos);
+      pass->x          = 0;
+      pass->width      = frame.width;
+      pass->height     = frame.height;
+      pass->first_part = i ? PART_BACKDROP : PART_CUBES;
+      pass->num_parts  = 1;
    }
-   if (cubes.update)
-      cubes_build();
 
-   glBindFramebuffer(GL_FRAMEBUFFER, hw_render.get_current_framebuffer());
-   glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
-   glViewport(0, 0, engine_width, engine_height);
-   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-   glEnable(GL_CULL_FACE);
-   glActiveTexture(GL_TEXTURE0);
-   glBindTexture(target, texture);
+   vec3_copy(center, cubes.player_pos);
+   vec3_add(center, look);
+   matrix_4x4_lookat(frame.passes[0].view, cubes.player_pos, center, up);
+   matrix_4x4_projection(frame.passes[0].proj, M3D_RADIANS(45.0f),
+         640.0f / 480.0f, 5.0f, 500.0f);
+   if (!camera_enable)
+   {
+      matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
+      m3d_mul(&frame.passes[0].proj, &flip, &frame.passes[0].proj);
+   }
+   matrix_4x4_identity(frame.passes[1].view);
+   matrix_4x4_identity(frame.passes[1].proj);
 
-   instancingviewer_draw_background();
-   if (cubes.num_vertices)
-      instancingviewer_draw_cubes(look);
-
-   glDisableVertexAttribArray(0);
-   glDisableVertexAttribArray(1);
-   glBindBuffer(GL_ARRAY_BUFFER, 0);
-   glUseProgram(0);
-   glBindTexture(target, 0);
-
-   video_cb(RETRO_HW_FRAME_BUFFER_VALID, engine_width, engine_height, 0);
+   if (!cubes.ready || !active_renderer->render(&frame, video_cb))
+      video_cb(NULL, frame.width, frame.height, 0); /* dupe the last frame */
 }
 
 static void instancingviewer_load_game(const struct retro_game_info *info)

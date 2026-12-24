@@ -130,6 +130,7 @@ static struct
    UINT64 fence_value;    /* the last one signalled */
 
    ID3D12RootSignature *mesh_rootsig;
+   ID3D12RootSignature *mesh_nearest_rootsig;
    ID3D12RootSignature *mipmap_rootsig;
    ID3D12PipelineState *mesh_pipelines[RENDER_MODE_COUNT];
    ID3D12PipelineState *mipmap_pipeline;
@@ -166,6 +167,7 @@ static struct
    UINT vertices_size;
    unsigned num_textures;
    unsigned num_parts;
+   bool nearest;          /* obj_scene.nearest */
 } d12;
 
 static void d12_log(enum retro_log_level level, const char *msg)
@@ -363,7 +365,8 @@ static uint8_t *d12_texture_begin(void *userdata, unsigned width,
    UINT64 size             = 0;
    void *map               = NULL;
    struct d12_texture *tex = (struct d12_texture*)userdata;
-   unsigned mips           = texture_mip_count(width, height);
+   unsigned mips           = d12.nearest
+      ? 1 : texture_mip_count(width, height);
 
    D3D_RELEASE(tex->upload);
    d12_texture_desc(&tex->desc, width, height, mips,
@@ -448,7 +451,7 @@ static bool d12_texture_load(struct d12_texture *tex, const char *path)
    sink.begin           = d12_texture_begin;
    sink.userdata        = tex;
    sink.rgba            = true;
-   sink.mipmap          = true;
+   sink.mipmap          = !d12.nearest;
    sink.want_compressed = true;
 
    result = texture_load(path, &sink, &tex->img);
@@ -776,6 +779,7 @@ static bool d12_scene_end(const struct obj_scene *scene)
    if (loaded && d12.textures && d12.parts)
    {
       d12.num_textures = scene->num_textures + 1;
+      d12.nearest      = scene->nearest;
       ret              = d12_load_scene(scene, loaded);
    }
    free(loaded);
@@ -815,6 +819,13 @@ static bool d12_negotiate(retro_environment_t environ_cb)
          RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, &nego);
 }
 
+/* The samplers are part of it. */
+static ID3D12RootSignature *d12_rootsig(enum render_mode mode)
+{
+   return mode == RENDER_MODE_IMAGE
+      ? d12.mesh_nearest_rootsig : d12.mesh_rootsig;
+}
+
 static bool d12_init_pipelines(void)
 {
    /* The names spirv-cross gives them, by location */
@@ -840,17 +851,22 @@ static bool d12_init_pipelines(void)
    frag[RENDER_MODE_MODEL_DISCARD].BytecodeLength  = sizeof(mesh_frag1_dxil);
    frag[RENDER_MODE_SCENE].pShaderBytecode         = mesh_frag2_dxil;
    frag[RENDER_MODE_SCENE].BytecodeLength          = sizeof(mesh_frag2_dxil);
+   frag[RENDER_MODE_IMAGE].pShaderBytecode         = mesh_frag3_dxil;
+   frag[RENDER_MODE_IMAGE].BytecodeLength          = sizeof(mesh_frag3_dxil);
 
    if (     FAILED(ID3D12Device_CreateRootSignature(d12.dev, 0, mesh_rootsig,
                   sizeof(mesh_rootsig), &d12_iid_root_signature,
                   (void**)&d12.mesh_rootsig))
+         || FAILED(ID3D12Device_CreateRootSignature(d12.dev, 0,
+                  mesh_nearest_rootsig, sizeof(mesh_nearest_rootsig),
+                  &d12_iid_root_signature,
+                  (void**)&d12.mesh_nearest_rootsig))
          || FAILED(ID3D12Device_CreateRootSignature(d12.dev, 0,
                   mipmap_rootsig, sizeof(mipmap_rootsig),
                   &d12_iid_root_signature, (void**)&d12.mipmap_rootsig)))
       return false;
 
    memset(&mesh, 0, sizeof(mesh));
-   mesh.pRootSignature                        = d12.mesh_rootsig;
    mesh.VS.pShaderBytecode                    = mesh_vert_dxil;
    mesh.VS.BytecodeLength                     = sizeof(mesh_vert_dxil);
    mesh.BlendState.RenderTarget[0].SrcBlend       = D3D12_BLEND_ONE;
@@ -880,7 +896,8 @@ static bool d12_init_pipelines(void)
    mesh.SampleDesc.Count                      = 1;
    for (i = 0; i < RENDER_MODE_COUNT; i++)
    {
-      mesh.PS = frag[i];
+      mesh.PS             = frag[i];
+      mesh.pRootSignature = d12_rootsig((enum render_mode)i);
       if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d12.dev, &mesh,
                   &d12_iid_pipeline_state, (void**)&d12.mesh_pipelines[i])))
          return false;
@@ -947,6 +964,7 @@ static void d12_destroy(void)
       D3D_RELEASE(d12.mesh_pipelines[i]);
    D3D_RELEASE(d12.mipmap_pipeline);
    D3D_RELEASE(d12.mesh_rootsig);
+   D3D_RELEASE(d12.mesh_nearest_rootsig);
    D3D_RELEASE(d12.mipmap_rootsig);
    D3D_RELEASE(d12.depth);
    D3D_RELEASE(d12.lighting);
@@ -1055,6 +1073,7 @@ static void d12_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass, size_t offset)
 {
    unsigned i;
+   unsigned end = render_end_part(pass, d12.num_parts);
    D3D12_VIEWPORT viewport;
    D3D12_RECT scissor;
    math_matrix_4x4 clip;
@@ -1088,7 +1107,7 @@ static void d12_draw_pass(const struct render_frame *frame,
          D12_ROOT_LIGHTING,
          ID3D12Resource_GetGPUVirtualAddress(d12.lighting) + offset);
 
-   for (i = 0; i < d12.num_parts; i++)
+   for (i = pass->first_part; i < end; i++)
    {
       const struct d12_part *part = &d12.parts[i];
       if (bound[0] != part->maps[0].ptr)
@@ -1136,7 +1155,7 @@ static bool d12_draw(struct d12_slot *slot, unsigned index,
 
    ID3D12GraphicsCommandList_SetDescriptorHeaps(d12.cmd, 1, &d12.view_heap);
    ID3D12GraphicsCommandList_SetGraphicsRootSignature(d12.cmd,
-         d12.mesh_rootsig);
+         d12_rootsig(frame->mode));
    ID3D12GraphicsCommandList_SetPipelineState(d12.cmd,
          d12.mesh_pipelines[frame->mode]);
    ID3D12GraphicsCommandList_IASetPrimitiveTopology(d12.cmd,

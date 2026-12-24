@@ -48,8 +48,19 @@ static const char *const gl_mesh_vertex[] = {
 static const char *const gl_mesh_mode[RENDER_MODE_COUNT] = {
    "#define MODE 0\n",
    "#define MODE 1\n",
-   "#define MODE 2\n"
+   "#define MODE 2\n",
+   "#define MODE 3\n"
 };
+
+/* What the camera's picture is sampled with where it is not an ordinary
+ * texture, which only the image viewer draws with. */
+#ifdef ANDROID
+#define GL_MESH_EXTERNAL
+static const char gl_mesh_external[] =
+   "#extension GL_OES_EGL_image_external : require\n"
+   "#define sampler2D samplerExternalOES\n"
+   "#define MODE 3\n";
+#endif
 
 static const char *const gl_mesh_fragment[] = {
    "#ifdef GL_ES\n",
@@ -69,6 +80,11 @@ static const char *const gl_mesh_fragment[] = {
    "uniform vec2 uMTLParams;\n",
    "void main() {\n",
    "  vec4 colorDiffuseFull = texture2D(sDiffuse, vTex);\n",
+   "#if MODE == 3\n",
+   "  vec3 toLight = uLightPos - vPos.xyz;\n",
+   "  float lit = 100.0 * inversesqrt(dot(toLight, toLight)) * smoothstep(0.0, 1.0, dot(normalize(toLight), vNormal.xyz));\n",
+   "  gl_FragColor = vec4(colorDiffuseFull.rgb * mix(uLightAmbient + lit, vec3(1.0), uMTLAmbient), uMTLParams.y);\n",
+   "#else\n",
    "  vec4 colorAmbientFull = texture2D(sAmbient, vTex);\n",
    "#if MODE == 1\n",
    "  if (colorDiffuseFull.a < 0.5)\n",
@@ -95,6 +111,7 @@ static const char *const gl_mesh_fragment[] = {
    "  float alpha = uMTLParams.y * colorDiffuseFull.a;\n",
    "#endif\n",
    "  gl_FragColor = vec4(diffuse + ambient + specular, alpha);\n",
+   "#endif\n",
    "}"
 };
 
@@ -130,6 +147,9 @@ struct gl_mesh_part
 static struct
 {
    struct gl_mesh_program programs[RENDER_MODE_COUNT];
+#ifdef GL_MESH_EXTERNAL
+   struct gl_mesh_program external; /* unusable without the extension */
+#endif
    struct gl_mesh_part *parts;
    GLuint *textures;     /* the scene's, 0 for one that did not load */
    struct gl_upload upload;
@@ -140,34 +160,44 @@ static struct
    bool inited;
 } gl_mesh;
 
-static bool gl_mesh_init_programs(void)
+/* prefix comes before the fragment shader. */
+static bool gl_mesh_program_new(struct gl_mesh_program *p,
+      const char *prefix)
 {
    static const char *const attribs[] = { "aVertex", "aNormal", "aTex" };
    static const char *const names[GL_MESH_NUM_UNIFORMS] = {
       "uModel", "uMVP", "uLightPos", "uLightAmbient", "uEyePos",
       "uMTLAmbient", "uMTLDiffuse", "uMTLSpecular", "uMTLParams"
    };
-   unsigned i, j;
+   unsigned i;
    const char *fragment[1 + ARRAY_SIZE(gl_mesh_fragment)];
 
+   fragment[0] = prefix;
    memcpy(&fragment[1], gl_mesh_fragment, sizeof(gl_mesh_fragment));
+   if (!(p->prog = gl_program_new(gl_mesh_vertex, ARRAY_SIZE(gl_mesh_vertex),
+               fragment, ARRAY_SIZE(fragment), attribs, 3)))
+      return false;
 
-   for (i = 0; i < RENDER_MODE_COUNT; i++)
-   {
-      struct gl_mesh_program *p = &gl_mesh.programs[i];
-      fragment[0] = gl_mesh_mode[i];
-      if (!(p->prog = gl_program_new(
-                  gl_mesh_vertex, ARRAY_SIZE(gl_mesh_vertex),
-                  fragment, ARRAY_SIZE(fragment), attribs, 3)))
-         return false;
-      for (j = 0; j < GL_MESH_NUM_UNIFORMS; j++)
-         p->uniforms[j] = glGetUniformLocation(p->prog, names[j]);
-      /* Kept by the program */
-      glUseProgram(p->prog);
-      glUniform1i(glGetUniformLocation(p->prog, "sDiffuse"), 0);
-      glUniform1i(glGetUniformLocation(p->prog, "sAmbient"), 1);
-   }
+   for (i = 0; i < GL_MESH_NUM_UNIFORMS; i++)
+      p->uniforms[i] = glGetUniformLocation(p->prog, names[i]);
+   /* Kept by the program */
+   glUseProgram(p->prog);
+   glUniform1i(glGetUniformLocation(p->prog, "sDiffuse"), 0);
+   glUniform1i(glGetUniformLocation(p->prog, "sAmbient"), 1);
    glUseProgram(0);
+   return true;
+}
+
+static bool gl_mesh_init_programs(void)
+{
+   unsigned i;
+   for (i = 0; i < RENDER_MODE_COUNT; i++)
+      if (!gl_mesh_program_new(&gl_mesh.programs[i], gl_mesh_mode[i]))
+         return false;
+#ifdef GL_MESH_EXTERNAL
+   if (camera_enable)
+      gl_mesh_program_new(&gl_mesh.external, gl_mesh_external);
+#endif
    return true;
 }
 
@@ -194,6 +224,10 @@ static void gl_mesh_destroy(void)
    for (i = 0; i < RENDER_MODE_COUNT; i++)
       if (gl_mesh.programs[i].prog)
          glDeleteProgram(gl_mesh.programs[i].prog);
+#ifdef GL_MESH_EXTERNAL
+   if (gl_mesh.external.prog)
+      glDeleteProgram(gl_mesh.external.prog);
+#endif
    if (gl_mesh.white)
       glDeleteTextures(1, &gl_mesh.white);
    if (gl_mesh.vbo)
@@ -262,7 +296,7 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
       char path[PATH_MAX_LENGTH];
       if (     scene->textures[i].used
             && obj_texture_path(&scene->textures[i], path, sizeof(path)))
-         gl_mesh.textures[i] = gl_texture_load(path, true);
+         gl_mesh.textures[i] = gl_texture_load(path, !scene->nearest);
       loaded[i] = gl_mesh.textures[i] != 0;
    }
 
@@ -286,24 +320,29 @@ static bool gl_mesh_scene_end(const struct obj_scene *scene)
    return true;
 }
 
-static void gl_mesh_draw(const struct gl_mesh_program *p)
+static void gl_mesh_draw(const struct gl_mesh_program *p,
+      const struct render_pass *pass, bool camera)
 {
    unsigned i;
+   unsigned end   = render_end_part(pass, gl_mesh.num_parts);
    GLuint diffuse = 0;
    GLuint ambient = 0;
 
-   for (i = 0; i < gl_mesh.num_parts; i++)
+   if (camera)
+      glBindTexture(camera_texture_target, camera_texture);
+
+   for (i = pass->first_part; i < end; i++)
    {
       const struct gl_mesh_part *part = &gl_mesh.parts[i];
 
-      if (part->ambient != ambient)
+      if (!camera && part->ambient != ambient)
       {
          ambient = part->ambient;
          glActiveTexture(GL_TEXTURE1);
          glBindTexture(GL_TEXTURE_2D, ambient);
          glActiveTexture(GL_TEXTURE0);
       }
-      if (part->diffuse != diffuse)
+      if (!camera && part->diffuse != diffuse)
       {
          diffuse = part->diffuse;
          glBindTexture(GL_TEXTURE_2D, diffuse);
@@ -318,26 +357,28 @@ static void gl_mesh_draw(const struct gl_mesh_program *p)
             part->material.params);
       glDrawArrays(GL_TRIANGLES, part->first, part->count);
    }
+
+   if (camera)
+      glBindTexture(camera_texture_target, 0);
 }
 
 static bool gl_mesh_render(const struct render_frame *frame,
       retro_video_refresh_t video_cb)
 {
    unsigned i;
-   math_matrix_4x4 flip;
-   const math_matrix_4x4 *clip     = NULL;
    const struct gl_mesh_program *p = &gl_mesh.programs[frame->mode];
 
    if (!gl_mesh.inited || !gl_mesh.num_parts)
       return false;
 
-   /* The frontend takes the frame's top row from the bottom one drawn,
-    * unless it was told the origin is at the bottom left. */
-   if (!hw_render.bottom_left_origin)
+#ifdef GL_MESH_EXTERNAL
+   if (frame->camera && camera_texture_target != GL_TEXTURE_2D)
    {
-      matrix_4x4_scale(flip, 1.0f, -1.0f, 1.0f);
-      clip = &flip;
+      if (!gl_mesh.external.prog)
+         return false;
+      p = &gl_mesh.external;
    }
+#endif
 
    glBindFramebuffer(GL_FRAMEBUFFER, hw_render.get_current_framebuffer());
    glViewport(0, 0, frame->width, frame->height);
@@ -345,7 +386,7 @@ static bool gl_mesh_render(const struct render_frame *frame,
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
    glEnable(GL_DEPTH_TEST);
-   glFrontFace(clip ? GL_CW : GL_CCW);
+   glFrontFace(GL_CCW);
    glEnable(GL_CULL_FACE);
    glEnable(GL_BLEND);
 
@@ -380,11 +421,11 @@ static bool gl_mesh_render(const struct render_frame *frame,
          glViewport(pass->x, 0, pass->width, pass->height);
          glScissor(pass->x, 0, pass->width, pass->height);
       }
-      render_fill_transform(&transform, frame, pass, clip);
+      render_fill_transform(&transform, frame, pass, NULL);
       glUniformMatrix4fv(p->uniforms[GL_MESH_MVP], 1, GL_FALSE,
             transform.mvp.data);
       glUniform3fv(p->uniforms[GL_MESH_EYE_POS], 1, pass->eye_pos);
-      gl_mesh_draw(p);
+      gl_mesh_draw(p, pass, frame->camera);
    }
    if (frame->num_passes > 1)
       glDisable(GL_SCISSOR_TEST);

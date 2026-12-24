@@ -625,7 +625,7 @@ static bool try_hw_context(const struct hw_context *context)
    if (context->renderer == &renderer_gl)
    {
       hw_render.depth              = true;
-      hw_render.bottom_left_origin = !camera_enable;
+      hw_render.bottom_left_origin = true;
    }
 
    if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render))
@@ -643,8 +643,8 @@ static bool try_hw_context(const struct hw_context *context)
    return true;
 }
 
-/* The one the frontend prefers, or else the first it takes. gl_only for a
- * program that has nothing but OpenGL. */
+/* The one the frontend prefers, or else the first it takes. gl_only for
+ * the camera, whose picture is an OpenGL texture. */
 static bool init_hw_render(bool gl_only)
 {
    unsigned i;
@@ -697,7 +697,10 @@ static bool init_camera(void)
    memset(&camera_cb, 0, sizeof(camera_cb));
    camera_texture        = 0;
    camera_texture_target = GL_TEXTURE_2D;
-   camera_enable         = variable_enabled("3dengine-camera-enable");
+   /* Only the image viewer shows it. */
+   camera_enable         =
+      engine_program_cb == &engine_program_instancingviewer
+      && variable_enabled("3dengine-camera-enable");
    if (!camera_enable)
       return true;
 
@@ -730,7 +733,6 @@ static bool init_camera(void)
 bool retro_load_game(const struct retro_game_info *info)
 {
    enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
-   bool gl_only                = false;
 
    if (!info || !info->path)
       return false;
@@ -738,11 +740,7 @@ bool retro_load_game(const struct retro_game_info *info)
    if (strstr(info->path, ".obj") || strstr(info->path, ".mtl"))
       engine_program_cb = &engine_program_modelviewer;
    else
-   {
-      /* camera textures, instanced cubes */
       engine_program_cb = &engine_program_instancingviewer;
-      gl_only           = true;
-   }
 
    update_variables();
    init_sensor();
@@ -762,7 +760,7 @@ bool retro_load_game(const struct retro_game_info *info)
       return false;
    }
 
-   if (!init_camera() || !init_hw_render(gl_only))
+   if (!init_camera() || !init_hw_render(camera_enable))
       return false;
 
 #ifdef HAVE_OPENGLES

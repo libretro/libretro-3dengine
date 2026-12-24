@@ -35,6 +35,13 @@ static const char *const mesh_hlsl[] = {
    "float4 ps_main(Varyings i) : COLOR0\n",
    "{\n",
    "   float4 full = tex2D(diffuse_map, i.tex);\n",
+   "#if MODE == 3\n",
+   "   float3 to_light = light.xyz - i.pos;\n",
+   "   float lit = 100.0 * rsqrt(dot(to_light, to_light))\n",
+   "      * smoothstep(0.0, 1.0, dot(normalize(to_light), i.normal));\n",
+   "   return float4(full.rgb * lerp(light_ambient.rgb + lit, 1.0,\n",
+   "      mtl_ambient.rgb), mtl_params.y);\n",
+   "#else\n",
    "   float4 full_ambient = tex2D(ambient_map, i.tex);\n",
    "#if MODE == 1\n",
    "   clip(full.a - 0.5);\n",
@@ -57,6 +64,7 @@ static const char *const mesh_hlsl[] = {
    "   return float4(color, mtl_params.y);\n",
    "#else\n",
    "   return float4(color, mtl_params.y * full.a);\n",
+   "#endif\n",
    "#endif\n",
    "}\n"
 };

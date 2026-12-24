@@ -1,6 +1,6 @@
 #version 450
 /* enum render_mode: 0 = model viewer, 1 = model viewer + discard hack,
- * 2 = scene walker. */
+ * 2 = scene walker, 3 = image viewer. */
 layout(constant_id = 0) const int MODE = 0;
 
 layout(location = 0) in vec2 vTex;
@@ -33,6 +33,18 @@ void main()
 {
    vec4 colorDiffuseFull = texture(sDiffuse, vTex);
    vec4 colorAmbientFull = texture(sAmbient, vTex);
+
+   /* Lit from a point, or where the material's ambient color is white
+    * not at all. */
+   if (MODE == 3)
+   {
+      vec3 toLight = u.lightPos.xyz - vPos.xyz;
+      float lit    = 100.0 * inversesqrt(dot(toLight, toLight))
+         * smoothstep(0.0, 1.0, dot(normalize(toLight), vNormal.xyz));
+      outColor     = vec4(colorDiffuseFull.rgb * mix(u.lightAmbient.rgb + lit,
+               vec3(1.0), m.ambient.rgb), m.params.y);
+      return;
+   }
 
    if (MODE == 1 && colorDiffuseFull.a < 0.5)
       discard;

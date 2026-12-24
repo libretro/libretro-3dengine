@@ -61,7 +61,7 @@ compile()
 compile "$FXC" 40 mesh.vert vs_4_0 vert.dxbc
 compile "$DXC" 60 mesh.vert vs_6_0 vert.dxil
 compile "$DXC" 60 mipmap.comp cs_6_0 mipmap.dxil
-for mode in 0 1 2; do
+for mode in 0 1 2 3; do
    compile "$FXC" 40 mesh.frag ps_4_0 frag$mode.dxbc -D SPIRV_CROSS_CONSTANT_ID_0=$mode
    compile "$DXC" 60 mesh.frag ps_6_0 frag$mode.dxil -D SPIRV_CROSS_CONSTANT_ID_0=$mode
 done
@@ -69,6 +69,11 @@ done
 # Root signatures. The parameters are numbered in d3d12_renderer.c, the
 # register spaces are the GLSL's descriptor sets.
 cat > "$tmp/rootsig.txt" << 'EOF'
+#ifdef NEAREST
+#define FILTER " filter = FILTER_MIN_MAG_MIP_POINT"
+#else
+#define FILTER " filter = FILTER_ANISOTROPIC, maxAnisotropy = 16"
+#endif
 #define MESH "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT" \
    " | DENY_HULL_SHADER_ROOT_ACCESS | DENY_DOMAIN_SHADER_ROOT_ACCESS" \
    " | DENY_GEOMETRY_SHADER_ROOT_ACCESS)," \
@@ -78,9 +83,9 @@ cat > "$tmp/rootsig.txt" << 'EOF'
    "DescriptorTable(SRV(t0, space = 1), visibility = SHADER_VISIBILITY_PIXEL)," \
    "DescriptorTable(SRV(t1, space = 1), visibility = SHADER_VISIBILITY_PIXEL)," \
    "StaticSampler(s0, space = 1, visibility = SHADER_VISIBILITY_PIXEL," \
-   " filter = FILTER_ANISOTROPIC, maxAnisotropy = 16)," \
+   FILTER ")," \
    "StaticSampler(s1, space = 1, visibility = SHADER_VISIBILITY_PIXEL," \
-   " filter = FILTER_ANISOTROPIC, maxAnisotropy = 16)"
+   FILTER ")"
 #define MIPMAP \
    "RootConstants(num32BitConstants = 2, b0)," \
    "DescriptorTable(SRV(t0), UAV(u1))," \
@@ -88,12 +93,13 @@ cat > "$tmp/rootsig.txt" << 'EOF'
    " addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP)"
 EOF
 "$DXC" -nologo -T rootsig_1_0 -E MESH -Fo "$tmp/mesh.rs" "$tmp/rootsig.txt"
+"$DXC" -nologo -T rootsig_1_0 -E MESH -D NEAREST=1 -Fo "$tmp/nearest.rs" "$tmp/rootsig.txt"
 "$DXC" -nologo -T rootsig_1_0 -E MIPMAP -Fo "$tmp/mipmap.rs" "$tmp/rootsig.txt"
 
 {
    header "mesh.vert and mesh.frag"
    words "$tmp/vert.dxbc" mesh_vert_dxbc
-   for mode in 0 1 2; do
+   for mode in 0 1 2 3; do
       words "$tmp/frag$mode.dxbc" mesh_frag${mode}_dxbc
    done
 } > mesh_dxbc.h
@@ -101,8 +107,9 @@ EOF
 {
    header "mesh.vert, mesh.frag and mipmap.comp"
    words "$tmp/mesh.rs" mesh_rootsig
+   words "$tmp/nearest.rs" mesh_nearest_rootsig
    words "$tmp/vert.dxil" mesh_vert_dxil
-   for mode in 0 1 2; do
+   for mode in 0 1 2 3; do
       words "$tmp/frag$mode.dxil" mesh_frag${mode}_dxil
    done
    words "$tmp/mipmap.rs" mipmap_rootsig

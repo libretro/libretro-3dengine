@@ -18,15 +18,15 @@ A model's textures can be PNG, JPEG, TGA or DDS files. Faces are drawn as single
 
 ## Graphics APIs
 
-| | Model viewer, scene walker | Image viewer | Shaders |
-| --- | --- | --- | --- |
-| OpenGL, OpenGL ES 2 | yes | yes | GLSL, compiled when the core starts |
-| Vulkan | yes | no | SPIR-V, precompiled |
-| Direct3D 9 | yes | no | HLSL, compiled when the core starts |
-| Direct3D 11 | yes | no | DXBC, precompiled |
-| Direct3D 12 | yes | no | DXIL, precompiled |
+| | Shaders |
+| --- | --- |
+| OpenGL, OpenGL ES 2 | GLSL, compiled when the core starts |
+| Vulkan | SPIR-V, precompiled |
+| Direct3D 9 | HLSL, compiled when the core starts |
+| Direct3D 11 | DXBC, precompiled |
+| Direct3D 12 | DXIL, precompiled |
 
-The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. The image viewer always asks for OpenGL.
+All content works with all of them. The core uses the API the frontend prefers, which in RetroArch is the current video driver, and otherwise the first one the frontend accepts. Only the image viewer's camera option needs OpenGL, and asks for it.
 
 ## Controls
 

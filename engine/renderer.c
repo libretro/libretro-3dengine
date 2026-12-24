@@ -59,6 +59,15 @@ void render_fill_material(struct render_material *out,
    out->params[3] = 0.0f;
 }
 
+unsigned render_end_part(const struct render_pass *pass, unsigned num_parts)
+{
+   if (pass->first_part >= num_parts)
+      return pass->first_part;
+   if (pass->num_parts > num_parts - pass->first_part)
+      return num_parts;
+   return pass->first_part + pass->num_parts;
+}
+
 void render_pick_textures(const struct obj_scene *scene,
       const struct obj_part *part, const bool *loaded,
       unsigned *diffuse, unsigned *ambient)

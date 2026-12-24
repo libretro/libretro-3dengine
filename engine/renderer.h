@@ -25,8 +25,7 @@
 #include "obj.h"
 #include "texture.h"
 
-/* The mesh renderers behind the model viewer and scene walker: one per
- * graphics API, all drawing the same picture. */
+/* The renderers: one per graphics API, all drawing the same picture. */
 
 /* The MODE of the mesh shaders. Every renderer builds all of them up
  * front, so that switching compiles nothing. */
@@ -35,6 +34,7 @@ enum render_mode
    RENDER_MODE_MODEL = 0,
    RENDER_MODE_MODEL_DISCARD,
    RENDER_MODE_SCENE,
+   RENDER_MODE_IMAGE,
    RENDER_MODE_COUNT
 };
 
@@ -46,9 +46,12 @@ struct render_pass
    unsigned x;            /* viewport origin in pixels */
    unsigned width;
    unsigned height;
+   unsigned first_part;   /* of the scene's */
+   unsigned num_parts;    /* or RENDER_ALL_PARTS */
 };
 
 #define RENDER_MAX_PASSES 2
+#define RENDER_ALL_PARTS  ((unsigned)-1)
 
 struct render_frame
 {
@@ -56,9 +59,11 @@ struct render_frame
    vec3_t light;          /* direction (model) or position (scene) */
    vec3_t ambient;
    enum render_mode mode;
+   bool camera;           /* OpenGL only: camera_texture stands in for
+                           * the scene's textures */
    unsigned width;
    unsigned height;
-   unsigned num_passes;   /* 2: side by side stereo */
+   unsigned num_passes;   /* two for side by side stereo */
    struct render_pass passes[RENDER_MAX_PASSES];
 };
 
@@ -137,6 +142,9 @@ void render_fill_lighting(struct render_lighting *out,
       const struct render_frame *frame, const struct render_pass *pass);
 void render_fill_material(struct render_material *out,
       const struct obj_material *material);
+
+/* The parts a pass draws, up to but not including the one returned */
+unsigned render_end_part(const struct render_pass *pass, unsigned num_parts);
 
 /* The textures a part samples: its diffuse map, and its ambient map or
  * failing that the diffuse one. An index into the scene's textures,

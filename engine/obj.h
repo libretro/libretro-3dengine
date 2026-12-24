@@ -69,6 +69,8 @@ struct obj_scene
    unsigned num_textures;
    unsigned num_vertices;  /* written by obj_scene_build() */
    unsigned max_vertices;  /* room obj_scene_build() needs */
+   bool nearest;           /* textures sampled as they are: the nearest
+                            * texel, no mipmaps */
 
    /* private */
    struct obj_file *files; /* the .obj, then every .mtl it names */

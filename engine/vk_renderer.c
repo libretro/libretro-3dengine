@@ -95,6 +95,7 @@ static struct
    VkPipelineLayout pipe_layout;
    VkPipeline pipelines[RENDER_MODE_COUNT];
    VkSampler sampler;
+   VkSampler sampler_nearest;
 
    /* struct render_lighting of every pass of every slot */
    VkDescriptorPool frame_pool;
@@ -130,6 +131,7 @@ static struct
    unsigned num_textures;
    struct vkr_part *parts;
    unsigned num_parts;
+   bool nearest;          /* obj_scene.nearest */
 } vkr;
 
 static void vkr_log(enum retro_log_level level, const char *msg)
@@ -929,7 +931,7 @@ static bool vkr_init_lighting(void)
    return true;
 }
 
-static bool vkr_init_sampler(void)
+static bool vkr_init_samplers(void)
 {
    VkSamplerCreateInfo info;
    memset(&info, 0, sizeof(info));
@@ -941,7 +943,13 @@ static bool vkr_init_sampler(void)
    info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
    info.maxLod       = VK_LOD_CLAMP_NONE;
-   return vkCreateSampler(vkr.dev, &info, NULL, &vkr.sampler) == VK_SUCCESS;
+   if (vkCreateSampler(vkr.dev, &info, NULL, &vkr.sampler) != VK_SUCCESS)
+      return false;
+   info.magFilter    = VK_FILTER_NEAREST;
+   info.minFilter    = VK_FILTER_NEAREST;
+   info.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   return vkCreateSampler(vkr.dev, &info, NULL, &vkr.sampler_nearest)
+      == VK_SUCCESS;
 }
 
 /* ---- the scene ------------------------------------------------------ */
@@ -1018,7 +1026,8 @@ static uint8_t *vkr_texture_begin(void *userdata, unsigned width,
       return NULL;
    tex->width  = width;
    tex->height = height;
-   tex->mips   = vkr.mipmaps ? texture_mip_count(width, height) : 1;
+   tex->mips   = vkr.mipmaps && !vkr.nearest
+      ? texture_mip_count(width, height) : 1;
    *pitch      = (size_t)width * 4;
    return tex->staging.map;
 }
@@ -1033,7 +1042,7 @@ static void vkr_load_textures(const struct obj_scene *scene, bool *loaded)
    memset(&sink, 0, sizeof(sink));
    sink.begin  = vkr_texture_begin;
    sink.rgba   = true;
-   sink.mipmap = true;
+   sink.mipmap = !vkr.nearest;
 
    for (i = 0; i < scene->num_textures; i++)
    {
@@ -1317,7 +1326,8 @@ static bool vkr_create_parts(const struct obj_scene *scene,
             writes[j].pBufferInfo    = &buffer;
             continue;
          }
-         images[j].sampler        = vkr.sampler;
+         images[j].sampler        = vkr.nearest ? vkr.sampler_nearest
+            : vkr.sampler;
          images[j].imageView      = vkr.textures[maps[j]].view;
          images[j].imageLayout    = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
          writes[j].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1345,6 +1355,7 @@ static bool vkr_scene_end(const struct obj_scene *scene)
    if (loaded && vkr.textures && vkr.parts)
    {
       vkr.num_textures = scene->num_textures + 1;
+      vkr.nearest      = scene->nearest;
       vkr_load_textures(scene, loaded);
       ret =    loaded[scene->num_textures]
             && vkr_create_textures(loaded)
@@ -1427,6 +1438,8 @@ static void vkr_destroy(void)
          vkDestroyPipeline(vkr.dev, vkr.pipelines[i], NULL);
    if (vkr.sampler)
       vkDestroySampler(vkr.dev, vkr.sampler, NULL);
+   if (vkr.sampler_nearest)
+      vkDestroySampler(vkr.dev, vkr.sampler_nearest, NULL);
    if (vkr.pipe_layout)
       vkDestroyPipelineLayout(vkr.dev, vkr.pipe_layout, NULL);
    if (vkr.part_layout)
@@ -1474,7 +1487,7 @@ static bool vkr_init(retro_environment_t environ_cb)
    if (     !vkr_pick_formats()
          || !vkr_init_render_pass()
          || !vkr_init_layouts()
-         || !vkr_init_sampler()
+         || !vkr_init_samplers()
          || !vkr_init_lighting()
          || !vkr_init_pipelines()
          || !vkr_commands_new(&vkr.upload_pool, &vkr.upload_cmd,
@@ -1499,6 +1512,7 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    struct render_transform transform;
    struct render_lighting lighting;
    const struct render_pass *pass = &frame->passes[index];
+   unsigned end                   = render_end_part(pass, vkr.num_parts);
 
    viewport.x             = (float)pass->x;
    viewport.y             = 0.0f;
@@ -1525,7 +1539,7 @@ static void vkr_record_pass(VkCommandBuffer cmd,
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
          vkr.pipe_layout, 0, 1, &vkr.frame_set, 1, &offset);
 
-   for (i = 0; i < vkr.num_parts; i++)
+   for (i = pass->first_part; i < end; i++)
    {
       const struct vkr_part *part = &vkr.parts[i];
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,

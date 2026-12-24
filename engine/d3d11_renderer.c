@@ -66,6 +66,7 @@ static struct
    ID3D11RasterizerState *raster;
    ID3D11DepthStencilState *depth_state;
    ID3D11SamplerState *sampler;
+   ID3D11SamplerState *sampler_nearest;
    ID3D11Buffer *transform;
    ID3D11Buffer *lighting;
 
@@ -81,6 +82,7 @@ static struct
    struct d11_part *parts;
    unsigned num_textures;
    unsigned num_parts;
+   bool nearest;       /* obj_scene.nearest */
 } d11;
 
 static void d11_log(enum retro_log_level level, const char *msg)
@@ -182,17 +184,22 @@ static ID3D11ShaderResourceView *d11_upload_end(struct d11_upload *up,
 {
    ID3D11Texture2D *tex          = NULL;
    ID3D11ShaderResourceView *srv = NULL;
+   bool mipmap                   = !d11.nearest;
 
    if (up->mapped)
       ID3D11DeviceContext_Unmap(d11.ctx, (ID3D11Resource*)up->staging, 0);
    if (loaded && up->staging)
    {
       D3D11_TEXTURE2D_DESC desc;
-      d11_texture_desc(&desc, up->width, up->height, 0,
+      d11_texture_desc(&desc, up->width, up->height, mipmap ? 0 : 1,
             DXGI_FORMAT_R8G8B8A8_UNORM);
       desc.Usage     = D3D11_USAGE_DEFAULT;
-      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-      desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (mipmap)
+      {
+         desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+         desc.MiscFlags  = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+      }
       if (SUCCEEDED(ID3D11Device_CreateTexture2D(d11.dev, &desc, NULL, &tex)))
       {
          if (SUCCEEDED(ID3D11Device_CreateShaderResourceView(d11.dev,
@@ -201,7 +208,8 @@ static ID3D11ShaderResourceView *d11_upload_end(struct d11_upload *up,
             ID3D11DeviceContext_CopySubresourceRegion(d11.ctx,
                   (ID3D11Resource*)tex, 0, 0, 0, 0,
                   (ID3D11Resource*)up->staging, 0, NULL);
-            ID3D11DeviceContext_GenerateMips(d11.ctx, srv);
+            if (mipmap)
+               ID3D11DeviceContext_GenerateMips(d11.ctx, srv);
          }
          else
             srv = NULL;
@@ -285,7 +293,7 @@ static ID3D11ShaderResourceView *d11_texture_load(const char *path)
    sink.begin           = d11_upload_begin;
    sink.userdata        = &up;
    sink.rgba            = true;
-   sink.mipmap          = true;
+   sink.mipmap          = !d11.nearest;
    sink.want_compressed = true;
 
    result = texture_load(path, &sink, &img);
@@ -422,6 +430,7 @@ static bool d11_scene_end(const struct obj_scene *scene)
    if (loaded && d11.textures && d11.parts)
    {
       d11.num_textures = scene->num_textures + 1;
+      d11.nearest      = scene->nearest;
       d11.num_parts    = scene->num_parts;
       ret              = d11_load_scene(scene, loaded);
    }
@@ -482,6 +491,8 @@ static bool d11_init_shaders(void)
    size[RENDER_MODE_MODEL_DISCARD] = sizeof(mesh_frag1_dxbc);
    code[RENDER_MODE_SCENE]         = mesh_frag2_dxbc;
    size[RENDER_MODE_SCENE]         = sizeof(mesh_frag2_dxbc);
+   code[RENDER_MODE_IMAGE]         = mesh_frag3_dxbc;
+   size[RENDER_MODE_IMAGE]         = sizeof(mesh_frag3_dxbc);
 
    for (i = 0; i < RENDER_MODE_COUNT; i++)
       if (FAILED(ID3D11Device_CreatePixelShader(d11.dev, code[i], size[i],
@@ -498,7 +509,7 @@ static bool d11_init_states(void)
 {
    D3D11_RASTERIZER_DESC raster;
    D3D11_DEPTH_STENCIL_DESC depth;
-   D3D11_SAMPLER_DESC sampler;
+   D3D11_SAMPLER_DESC sampler, nearest;
 
    memset(&raster, 0, sizeof(raster));
    raster.FillMode              = D3D11_FILL_SOLID;
@@ -519,6 +530,9 @@ static bool d11_init_states(void)
    sampler.MaxAnisotropy  = 16;
    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
    sampler.MaxLOD         = D3D11_FLOAT32_MAX;
+   nearest                = sampler;
+   nearest.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
+   nearest.MaxAnisotropy  = 1;
 
    return SUCCEEDED(ID3D11Device_CreateRasterizerState(d11.dev, &raster,
                &d11.raster))
@@ -526,6 +540,8 @@ static bool d11_init_states(void)
                &d11.depth_state))
       && SUCCEEDED(ID3D11Device_CreateSamplerState(d11.dev, &sampler,
                &d11.sampler))
+      && SUCCEEDED(ID3D11Device_CreateSamplerState(d11.dev, &nearest,
+               &d11.sampler_nearest))
       && (d11.transform = d11_buffer_new(sizeof(struct render_transform),
                D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, NULL))
       && (d11.lighting = d11_buffer_new(sizeof(struct render_lighting),
@@ -560,6 +576,7 @@ static void d11_destroy(void)
    D3D_RELEASE(d11.raster);
    D3D_RELEASE(d11.depth_state);
    D3D_RELEASE(d11.sampler);
+   D3D_RELEASE(d11.sampler_nearest);
    D3D_RELEASE(d11.transform);
    D3D_RELEASE(d11.lighting);
    D3D_RELEASE(d11.depth);
@@ -667,8 +684,8 @@ static void d11_set_state(const struct d11_slot *slot, enum render_mode mode)
    UINT stride = sizeof(struct obj_vertex);
    UINT offset = 0;
 
-   samplers[0] = d11.sampler;
-   samplers[1] = d11.sampler;
+   samplers[0] = d11.nearest ? d11.sampler_nearest : d11.sampler;
+   samplers[1] = samplers[0];
 
    ID3D11DeviceContext_IASetInputLayout(d11.ctx, d11.layout);
    ID3D11DeviceContext_IASetPrimitiveTopology(d11.ctx,
@@ -693,6 +710,7 @@ static void d11_draw_pass(const struct render_frame *frame,
       const struct render_pass *pass)
 {
    unsigned i;
+   unsigned end = render_end_part(pass, d11.num_parts);
    D3D11_VIEWPORT viewport;
    math_matrix_4x4 clip;
    struct render_transform transform;
@@ -716,7 +734,7 @@ static void d11_draw_pass(const struct render_frame *frame,
          || !d11_buffer_write(d11.lighting, &lighting, sizeof(lighting)))
       return;
 
-   for (i = 0; i < d11.num_parts; i++)
+   for (i = pass->first_part; i < end; i++)
    {
       const struct d11_part *part = &d11.parts[i];
       if (bound[0] != part->maps[0] || bound[1] != part->maps[1])
