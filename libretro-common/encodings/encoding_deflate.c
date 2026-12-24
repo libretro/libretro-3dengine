@@ -616,6 +616,7 @@ struct rinflate
    uint32_t       gz_count;   /* bytes still to skip in the current field*/
    int            gz_step;    /* sub-step within a header field          */
 
+   int            defer_window; /* commit only at the end of this binding */
    int            error;
 };
 
@@ -1049,31 +1050,30 @@ static int rinf_window_commit(struct rinflate *s)
       return 1;
    if (!rinf_window_reserve(s))
       return 0;
-   src = s->out + s->wcur;
-   if (n > 32768)
+   /* A complete replacement has no surviving prefix. Start at zero
+    * even if the previous commit or dictionary ended mid-window. */
+   if (n >= 32768)
    {
-      src += n - 32768;
-      n    = 32768;
+      memcpy(s->window, s->out + (s->out_pos - 32768), 32768);
+      s->wnext  = 0;
+      s->whave  = 32768;
+      s->wcur   = (uint32_t)s->out_pos;
+      s->wprior = 0;
+      return 1;
    }
-   /* Append n bytes into the ring at wnext, in at most two memcpys.
-    * n is bounded by the ring size above, so the copy wraps at most
-    * once.  This runs once per process() call over the whole slice -
-    * a byte loop here costs as much as the inflate that produced the
-    * data when the caller feeds small slices (rpng uses 32 KB). */
+
+   src = s->out + s->wcur;
    {
       size_t first = 32768 - s->wnext;
-      if (first > n)
-         first = n;
-      memcpy(s->window + s->wnext, src, first);
-      s->wnext += (uint32_t)first;
-      if (s->wnext == 32768)
-         s->wnext = 0;
-      if (first < n)
+      if (n <= first)
+         memcpy(s->window + s->wnext, src, n);
+      else
       {
+         memcpy(s->window + s->wnext, src, first);
          memcpy(s->window, src + first, n - first);
-         s->wnext = (uint32_t)(n - first);
       }
    }
+   s->wnext = (s->wnext + (uint32_t)n) & 32767;
    s->whave += (uint32_t)n;
    if (s->whave > 32768) s->whave = 32768;
    s->wcur   = (uint32_t)s->out_pos;
@@ -1155,6 +1155,7 @@ void rinflate_reset(void *data, int window_bits)
    s->whave            = 0;
    s->wnext            = 0;
    s->output_ring      = 0;
+   s->defer_window     = 0;
    s->wprior           = 0;
    s->wcur             = 0;
 
@@ -1214,9 +1215,24 @@ int rinflate_use_output_ring(void *data, uint32_t size)
    return size >= 65536 && rinflate_use_output_history(data, size);
 }
 
+int rinflate_defer_window(void *data)
+{
+   struct rinflate *s = (struct rinflate*)data;
+   if (!s || !s->out || s->out_pos || s->output_ring)
+      return 0;
+   s->defer_window = 1;
+   return 1;
+}
+
 void rinflate_set_out(void *data, uint8_t *out, size_t size)
 {
    struct rinflate *s = (struct rinflate*)data;
+   if (s->defer_window && s->out_pos != s->wcur)
+   {
+      s->error = 1;
+      return;
+   }
+   s->defer_window = 0;
    if (s->output_ring)
    {
       /* Only a full-size ring keeps its old 32 KiB tail clear of
@@ -2218,6 +2234,7 @@ done:
     * The commit cannot move to rinflate_set_out instead: callers such
     * as rpng unfilter the output in place before they rebind. */
    if (status != RDEFLATE_PROCESS_END && !s->output_ring
+         && (!s->defer_window || s->out_pos == s->out_size)
          && !rinf_window_commit(s))
    {
       s->error = 1;

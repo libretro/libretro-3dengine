@@ -195,12 +195,13 @@ struct idat_span
 {
    size_t   off;             /* payload start, relative to buff_start   */
    uint32_t len;
+   uint32_t repeat;          /* additional equal-sized adjacent IDATs */
 };
 
 struct idat_spans
 {
    struct idat_span *v;
-   struct idat_span first;
+   struct idat_span first[3];
    size_t n;
    size_t cap;               /* elements allocated                      */
    size_t total;             /* summed payload bytes across all spans   */
@@ -302,7 +303,7 @@ struct rpng_process
    size_t span_idx;          /* current IDAT span being fed             */
    uint32_t span_pos;        /* bytes of it already consumed            */
    size_t inflate_alloc;     /* allocation includes any callback rows */
-   size_t borrowed_end;      /* end of bound output, zero for owned history */
+   size_t borrowed_end;      /* end of output kept intact across refills */
    size_t inflated_total;    /* monotone bytes produced by the stream   */
    size_t total_out;
    size_t pass_size;
@@ -4206,6 +4207,12 @@ static int rpng_reverse_filter_adam7_iterate(uint32_t **data_,
    if (!to_next)
       return IMAGE_PROCESS_END;
 
+   /* Keep borrowed output intact until the inflater has saved its
+    * history at the slice boundary, or the whole image is ready. */
+   if (pngp->borrowed_end && pngp->avail_out
+         && !(pngp->flags & RPNG_PROCESS_FLAG_INFLATE_INITIALIZED))
+      return RPNG_FILTER_WAIT;
+
    if ((ret = rpng_reverse_filter_init(ihdr, pngp)) == 1)
       return IMAGE_PROCESS_NEXT;
    else if (ret == RPNG_FILTER_WAIT)
@@ -4343,6 +4350,23 @@ static int rpng_reverse_filter_adam7(uint32_t **data_,
  * it is half of them. */
 #define RPNG_INFLATE_SLICE 65536
 
+/* Advance through a run without handing chunk headers or CRCs to
+ * the inflater. Only the ordinary chunk walk builds runs. */
+static INLINE bool rpng_next_span(struct idat_spans *sp,
+      struct rpng_process *p)
+{
+   struct idat_span *cur = &sp->v[p->span_idx];
+   p->span_pos = 0;
+   if (cur->repeat)
+   {
+      cur->repeat--;
+      cur->off += (size_t)cur->len + 12;
+   }
+   else
+      p->span_idx++;
+   return p->span_idx < sp->n;
+}
+
 static int rpng_load_image_argb_process_inflate_init(
       rpng_t *rpng, uint32_t **data)
 {
@@ -4368,23 +4392,23 @@ static int rpng_load_image_argb_process_inflate_init(
     * one IDAT span at a time (the accumulated idat_buf copy this
     * replaces was ~20% of a decode's DRAM traffic on a small cache,
     * and its allocation the decode's largest after the inflate
-    * buffer).  Skip any spans already fully consumed, then hand the
-    * backend the remainder of the current one; set_in only
-    * resets the backend's input window, so re-declaring the remainder each
-    * call is the normal streaming usage. */
+    * buffer).  Skip any spans already fully consumed, then bind a fresh
+    * span once. Both inflate backends keep their input cursor when
+    * the output fills before the span is consumed. */
    while (   process->span_idx < rpng->idat_buf.n
           && process->span_pos >= rpng->idat_buf.v[process->span_idx].len)
    {
-      process->span_idx++;
-      process->span_pos = 0;
+      rpng_next_span(&rpng->idat_buf, process);
    }
    if (process->span_idx < rpng->idat_buf.n)
    {
-      const struct idat_span *sp = &rpng->idat_buf.v[process->span_idx];
-      process->stream_backend->set_in(process->stream,
-            (rpng->idat_base ? rpng->idat_base : rpng->buff_start)
-            + sp->off + process->span_pos,
-            sp->len - process->span_pos);
+      if (!process->span_pos)
+      {
+         const struct idat_span *sp = &rpng->idat_buf.v[process->span_idx];
+         process->stream_backend->set_in(process->stream,
+               (rpng->idat_base ? rpng->idat_base : rpng->buff_start)
+               + sp->off, sp->len);
+      }
    }
    else
    {
@@ -4395,6 +4419,12 @@ static int rpng_load_image_argb_process_inflate_init(
             rpng->buff_start, 0);
    }
 
+   /* A partial fill leaves the backend bound to the same writable
+    * range. Filtering can only release more space. Recompute the ring
+    * position and limits once that range has been exhausted. */
+   if (process->inflated_total < process->borrowed_end)
+      slice = (uint32_t)(process->borrowed_end - process->inflated_total);
+   else
    {
       /* Bounded Adam7 reuses the base for every pass. total_out is
        * relative to the current pass, including pass 7's ring. */
@@ -4410,23 +4440,27 @@ static int rpng_load_image_argb_process_inflate_init(
       size_t free_sp = flat ? contig
          : process->ring_size - (rel - process->restore_buf_size);
       size_t bound   = process->avail_out;
+      /* A completed file walk has every span available. Row sinks can
+       * then wait for history to drain without waiting for more input.
+       * External APNG slices can have IEND before their payload. */
+      bool complete = (rpng->flags & RPNG_FLAG_HAS_IEND) && !rpng->idat_base;
+      bool can_wait = !rpng->rows || complete;
       /* Direct RGBA unfilters into separate pixels. A complete raw
        * ring can double as inflate history across any number of fills.
        * If pixels share the ring allocation, require the full input
        * up front so no partial fill is unfiltered over live history. */
       bool direct_ring = !flat
          && process->ring_size <= 2 * RPNG_INFLATE_SLICE + 1024
-         && (process->inflate_alloc ||
-               ((rpng->flags & RPNG_FLAG_HAS_IEND) && !rpng->idat_base))
+         && (process->inflate_alloc || complete)
          && rpng_unfilter_direct(&rpng->ihdr, process);
       /* A single binding can supply its own history even below the
-       * wrap minimum. Leave row callbacks and Adam7 incremental. */
-      bool single = (!rpng->rows || direct_ring) && !rpng->ihdr.interlace
+       * wrap minimum. Direct rows never overwrite raw samples. */
+      bool single = (can_wait || direct_ring)
          && process->ring_size == process->inflate_buf_size
          && process->ring_size <= 2 * RPNG_INFLATE_SLICE + 1024;
       /* Leave room for 32 KiB of history, a held predictor and two
        * unfiltered rows, with space to refill after a wrap. */
-      bool delayed = !rpng->rows && !rpng->ihdr.interlace
+      bool delayed = can_wait && !rpng->ihdr.interlace
          && process->inflate_alloc && process->ring_size < process->inflate_buf_size
          && process->ring_size >= 2 * RPNG_INFLATE_SLICE
          && process->pitch < RPNG_INFLATE_SLICE / 4
@@ -4449,32 +4483,32 @@ static int rpng_load_image_argb_process_inflate_init(
       slice = (uint32_t)bound;
       if (!slice)  /* ring momentarily full; filters must drain first */
          return 0;
-      /* A partial fill only exhausted the input span. Continue in the
-       * same backend output until it reaches the ring boundary. */
-      if (!process->borrowed_end || process->inflated_total == process->borrowed_end)
+      /* After wrapping, only the space released by the filter is
+       * writable. Grow that binding as more rows are released, so
+       * backward distances still address the same ring. */
+      if (process->borrowed_end && wpos)
       {
-         /* After wrapping, only the space released by the filter is
-          * writable. Grow that binding as more rows are released, so
-          * backward distances still address the same ring. */
-         if (process->borrowed_end && wpos)
-         {
-            if (!process->stream_backend->define(process->stream,
-                     "extend_out", (uint32_t)(wpos + slice)))
-               goto error;
-         }
-         else
-            process->stream_backend->set_out(process->stream,
-                  process->inflate_base + wpos, slice);
-         if (process->borrowed_end ||
-               (!process->inflated_total && (single || direct_ring || delayed)
-                && slice == process->ring_size
-                && process->stream_backend->define
-                && process->stream_backend->define(process->stream,
-                      single ? "output_history" : "output_ring", slice)))
-            process->borrowed_end = process->inflated_total + slice;
+         if (!process->stream_backend->define(process->stream,
+                  "extend_out", (uint32_t)(wpos + slice)))
+            goto error;
       }
-      else if (slice > process->borrowed_end - process->inflated_total)
-         slice = (uint32_t)(process->borrowed_end - process->inflated_total);
+      else
+         process->stream_backend->set_out(process->stream,
+               process->inflate_base + wpos, slice);
+      if (process->borrowed_end ||
+            (!process->inflated_total && (single || direct_ring || delayed)
+             && slice == process->ring_size
+             && process->stream_backend->define
+             && process->stream_backend->define(process->stream,
+                   single ? "output_history" : "output_ring", slice)))
+         process->borrowed_end = process->inflated_total + slice;
+      /* Passes 1-6 already wait for all their samples. Pass 7
+       * filters rows as they arrive, so it cannot promise this. */
+      else if (bounded && flat
+            && process->stream_backend->define
+            && process->stream_backend->define(process->stream,
+                  "defer_window", slice))
+         process->borrowed_end = process->inflated_total + slice;
    }
 
    zstatus = process->stream_backend->trans(
@@ -4500,12 +4534,12 @@ static int rpng_load_image_argb_process_inflate_init(
       uint32_t rd_all = rd, wn_all = wn;
       while (   zstatus && err == TRANS_STREAM_ERROR_AGAIN
              && wn_all < slice
-             && process->span_idx + 1 < rpng->idat_buf.n
+             && process->span_idx < rpng->idat_buf.n
              && process->span_pos >= rpng->idat_buf.v[process->span_idx].len)
       {
          const struct idat_span *sp;
-         process->span_idx++;
-         process->span_pos = 0;
+         if (!rpng_next_span(&rpng->idat_buf, process))
+            break;
          sp = &rpng->idat_buf.v[process->span_idx];
          process->stream_backend->set_in(process->stream,
                (rpng->idat_base ? rpng->idat_base : rpng->buff_start)
@@ -4525,6 +4559,12 @@ static int rpng_load_image_argb_process_inflate_init(
       rd = rd_all;
       wn = wn_all;
    }
+
+   /* Bounded Adam7 borrows one binding only. Its next slice may
+    * start anywhere, including back at the base for a new pass. */
+   if (rpng->ihdr.interlace && process->ring_size < process->inflate_buf_size
+         && process->inflated_total == process->borrowed_end)
+      process->borrowed_end = 0;
 
    /* No input taken and no output made means the backend cannot get any
     * further - a truncated or corrupt stream.  Without this the
@@ -4784,8 +4824,7 @@ static int rpng_load_image_argb_process_output_init(
  * inflate time regardless of how much of it accumulated. */
 #define RPNG_IDAT_MAX ((size_t)-1 / 2)
 
-/* Keep the first span inline. The streaming decoder reuses it
- * for every refill, and single-IDAT files need no vector either. */
+/* Inline a short first chunk, a run of full chunks and a final tail. */
 /* Record one IDAT payload.  Both caps mirror the copying path this
  * replaces: total payload bytes stay bounded by RPNG_IDAT_MAX exactly
  * as before (the overflow-guarded accumulation was the subject of a
@@ -4794,28 +4833,41 @@ static int rpng_load_image_argb_process_output_init(
  * cannot make the bookkeeping allocation exceed what the old payload
  * copy could ever have reached. */
 static bool rpng_idat_append_span(struct idat_spans *sp,
-      size_t off, uint32_t chunk_size)
+      size_t off, uint32_t chunk_size, bool file_chunk)
 {
    if (chunk_size > RPNG_IDAT_MAX - sp->total)
       return false;
    if (!sp->v)
    {
-      sp->v = &sp->first;
-      sp->cap = 1;
+      sp->v = sp->first;
+      sp->cap = ARRAY_SIZE(sp->first);
+   }
+   else if (file_chunk && sp->n)
+   {
+      struct idat_span *last = &sp->v[sp->n - 1];
+      /* The parser has already bounded each chunk by the file size. */
+      if (last->len == chunk_size && last->repeat < UINT32_MAX
+            && off - last->off == ((size_t)last->repeat + 1)
+               * ((size_t)chunk_size + 12))
+      {
+         last->repeat++;
+         sp->total += chunk_size;
+         return true;
+      }
    }
    if (sp->n >= sp->cap)
    {
       struct idat_span *nv;
-      size_t ncap = sp->cap == 1 ? 8 : sp->cap * 2;
+      size_t ncap = sp->cap < 8 ? 8 : sp->cap * 2;
       if (sp->n >= RPNG_IDAT_MAX / sizeof(*sp->v))
          return false;
       if (ncap > RPNG_IDAT_MAX / sizeof(*sp->v))
          ncap = RPNG_IDAT_MAX / sizeof(*sp->v);
-      if (sp->v == &sp->first)
+      if (sp->v == sp->first)
       {
          if (!(nv = (struct idat_span*)malloc(ncap * sizeof(*nv))))
             return false;
-         nv[0] = sp->first;
+         memcpy(nv, sp->first, sizeof(sp->first));
       }
       else if (!(nv = (struct idat_span*)realloc(sp->v, ncap * sizeof(*nv))))
          return false;
@@ -4824,6 +4876,7 @@ static bool rpng_idat_append_span(struct idat_spans *sp,
    }
    sp->v[sp->n].off = off;
    sp->v[sp->n].len = chunk_size;
+   sp->v[sp->n].repeat = 0;
    sp->n++;
    sp->total += chunk_size;
    return true;
@@ -5387,7 +5440,7 @@ bool rpng_iterate_image(rpng_t *rpng)
          if (chunk_size)
          {
             if (!rpng_idat_append_span(&rpng->idat_buf,
-                  (size_t)(buf - rpng->buff_start), chunk_size))
+                  (size_t)(buf - rpng->buff_start), chunk_size, true))
                return false;
          }
 
@@ -5785,6 +5838,22 @@ error:
    return IMAGE_PROCESS_ERROR;
 }
 
+/* Streaming inputs replace one consumed span at a time. Keep the
+ * descriptor in place across refills, including APNG slices. */
+static INLINE bool rpng_refill(rpng_t *r, size_t off, uint32_t size)
+{
+   struct idat_spans *sp = &r->idat_buf;
+   sp->n = 0;
+   if (!rpng_idat_append_span(sp, off, size, false))
+      return false;
+   if (r->process)
+   {
+      r->process->span_idx = r->process->span_pos = 0;
+      r->process->avail_in = size;
+   }
+   return true;
+}
+
 /* Interleave the ordinary chunk parser and pixel decoder. Only one
  * borrowed IDAT span is live, even when a chunk crosses many refills.
  * The file cursor points just beyond that span, the inflater's cursor
@@ -5799,15 +5868,14 @@ int rpng_stream_step(rpng_t *r, void **pixels, unsigned *width,
       return IMAGE_PROCESS_ERROR;
    p = r->process;
    len = (size_t)(r->buff_end - r->buff_start) + 1;
-   if (!r->pixels_done && ((p && p->avail_in)
-            || (r->flags & RPNG_FLAG_HAS_IEND)))
-   {
-      ret = rpng_process_image(r, pixels, len, width, height, rgba);
-      if (ret != IMAGE_PROCESS_END) return ret;
-      r->pixels_done = true;
-   }
    if (r->flags & RPNG_FLAG_HAS_IEND)
-      return IMAGE_PROCESS_END;
+   {
+      if (r->pixels_done)
+         return IMAGE_PROCESS_END;
+      goto process;
+   }
+   if (!r->pixels_done && p && p->avail_in)
+      goto process;
 
    available = r->buff_data <= r->avail_end
          ? (size_t)(r->avail_end - r->buff_data) + 1 : 0;
@@ -5849,26 +5917,30 @@ int rpng_stream_step(rpng_t *r, void **pixels, unsigned *width,
    }
    if (!available) goto wait;
    if (available > r->idat_left) available = r->idat_left;
-   if (!r->pixels_done)
-   {
-      /* Reuse the descriptor only after the backend consumed the
-       * previous span, retaining its bit accumulator and history. */
-      r->idat_buf.n = 0;
-      if (!rpng_idat_append_span(&r->idat_buf,
-               (size_t)(r->buff_data - r->buff_start), (uint32_t)available))
-         return IMAGE_PROCESS_ERROR;
-      if (p)
-      {
-         p->span_idx = p->span_pos = 0;
-         p->avail_in = available;
-      }
-   }
+   if (!r->pixels_done && !rpng_refill(r,
+            (size_t)(r->buff_data - r->buff_start), (uint32_t)available))
+      return IMAGE_PROCESS_ERROR;
    r->buff_data += available;
    r->idat_left -= (uint32_t)available;
    if (!r->idat_left) r->buff_data += 4; /* CRC, as in the chunk walk */
-   if (!p && !r->pixels_done)
-      return rpng_process_image(r, pixels, len, width, height, rgba);
-   return IMAGE_PROCESS_NEXT;
+   if (r->pixels_done)
+      return IMAGE_PROCESS_NEXT;
+
+process:
+   /* Consume a fresh span in this step. When it drains at the
+    * resident frontier, request more input without an empty step. */
+   ret = rpng_process_image(r, pixels, len, width, height, rgba);
+   if (ret == IMAGE_PROCESS_END)
+   {
+      r->pixels_done = true;
+      if (!(r->flags & RPNG_FLAG_HAS_IEND))
+         return IMAGE_PROCESS_NEXT;
+   }
+   if (ret == IMAGE_PROCESS_NEXT && p && !p->avail_in
+         && r->buff_data > r->avail_end && r->avail_end < r->buff_end
+         && !(r->flags & RPNG_FLAG_HAS_IEND))
+      return IMAGE_PROCESS_WAIT;
+   return ret;
 wait:
    return r->avail_end < r->buff_end ? IMAGE_PROCESS_WAIT : IMAGE_PROCESS_ERROR;
 }
@@ -5898,7 +5970,7 @@ void rpng_free(rpng_t *rpng)
 
    image_cms_free(rpng->cms);
 
-   if (rpng->idat_buf.v != &rpng->idat_buf.first)
+   if (rpng->idat_buf.v != rpng->idat_buf.first)
       free(rpng->idat_buf.v);
    if (rpng->process)
    {
@@ -5938,14 +6010,8 @@ int rpng_process_slice(rpng_t *r, const uint8_t *base, size_t off,
    if (size)
    {
       r->idat_base  = base;
-      r->idat_buf.n = 0;
-      if (!rpng_idat_append_span(&r->idat_buf, off, size))
+      if (!rpng_refill(r, off, size))
          return IMAGE_PROCESS_ERROR;
-      if (r->process)
-      {
-         r->process->span_idx = r->process->span_pos = 0;
-         r->process->avail_in = size;
-      }
    }
    else if (!r->process)
       return IMAGE_PROCESS_ERROR;
@@ -5985,7 +6051,7 @@ bool rpng_add_idat_spans(rpng_t *rpng, const uint8_t *base,
       if (v[i].len != (uint32_t)v[i].len)
          return false;
       if (v[i].len && !rpng_idat_append_span(&rpng->idat_buf,
-               v[i].off, (uint32_t)v[i].len))
+               v[i].off, (uint32_t)v[i].len, false))
          return false;
    }
    return true;
