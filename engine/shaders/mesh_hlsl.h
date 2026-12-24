@@ -2,7 +2,9 @@
  * runs. A line a string: C89 promises no more than 509 characters in one.
  *
  * Vertex constants: struct render_transform at c0. Pixel constants: struct
- * render_lighting at c0, struct render_material at c3.
+ * render_lighting at c0, struct render_material at c3. The pixel shader's
+ * are one array, as Wine's compiler ignores register() and closes the gaps
+ * that constants a mode does not use would leave.
  *
  * MODE is enum render_mode for the pixel shader, and for the vertex shader
  * whether it draws instances. */
@@ -33,13 +35,14 @@ static const char *const mesh_hlsl[] = {
    "   o.pos = mul(model, v).xyz;\n",
    "   o.normal = mul(model, float4(normal, 0.0)).xyz;\n",
    "}\n",
-   "float4 light : register(c0);\n",
-   "float4 light_ambient : register(c1);\n",
-   "float4 eye : register(c2);\n",
-   "float4 mtl_ambient : register(c3);\n",
-   "float4 mtl_diffuse : register(c4);\n",
-   "float4 mtl_specular : register(c5);\n",
-   "float4 mtl_params : register(c6);\n",
+   "float4 u[7] : register(c0);\n",
+   "#define light u[0]\n",
+   "#define light_ambient u[1]\n",
+   "#define eye u[2]\n",
+   "#define mtl_ambient u[3]\n",
+   "#define mtl_diffuse u[4]\n",
+   "#define mtl_specular u[5]\n",
+   "#define mtl_params u[6]\n",
    "sampler2D diffuse_map : register(s0);\n",
    "sampler2D ambient_map : register(s1);\n",
    "float4 ps_main(Varyings i) : COLOR0\n",
