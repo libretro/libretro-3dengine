@@ -624,6 +624,10 @@ bool vr_update(struct retro_vr_frame_state *fs, bool capable, bool *dupe)
 }
 static bool try_hw_context(const struct hw_context *context)
 {
+#ifdef HAVE_DEKO3D
+   if (context->renderer == &renderer_deko3d && !renderer_deko3d_library())
+      return false;
+#endif
    memset(&hw_render, 0, sizeof(hw_render));
    hw_render.context_type    = context->type;
    hw_render.context_reset   = context_reset;
@@ -637,11 +641,6 @@ static bool try_hw_context(const struct hw_context *context)
    /* Everything stays loaded when the frontend restarts its video */
    if (context->renderer == &renderer_metal)
       hw_render.cache_context = true;
-#endif
-#if defined(HAVE_DEKO3D) && !defined(__SWITCH2__)
-   /* Where the frontend's device has it, see libretro_deko3d.h */
-   if (context->renderer == &renderer_deko3d)
-      hw_render.bottom_left_origin = true;
 #endif
 
    if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render))

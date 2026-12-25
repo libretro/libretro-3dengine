@@ -169,15 +169,15 @@ else ifneq (,$(findstring webos,$(platform)))
    endif
    HAVE_VULKAN = 0
 
-# Nintendo Switch. HAVE_DEKO3D=1 adds the deko3d renderer. RetroArch has
-# to be built with it as well, since that is what links the library, and
-# has it off by default like this.
+# Nintendo Switch, and the Switch 2 after it. The deko3d renderer is there
+# where the SDK has the header. The library is RetroArch's: in one without
+# it the core draws with OpenGL.
 else ifeq ($(platform), libnx)
    include $(DEVKITPRO)/libnx/switch_rules
    TARGET := $(TARGET_NAME)_libretro_$(platform).a
    fpic := -fPIE
    STATIC_LINKING=1
-   HAVE_DEKO3D ?= 0
+   HAVE_DEKO3D ?= $(if $(wildcard $(LIBNX)/include/deko3d.h),1,0)
 
    CFLAGS += -march=armv8-a+crc -mtune=cortex-a57 -mtp=soft -mcpu=cortex-a57+crc+fp+simd \
              -ffunction-sections -fdata-sections -ftls-model=local-exec \
@@ -199,6 +199,7 @@ else ifeq ($(platform), libounce)
 
    LDFLAGS += -Wl,-soname,$(TARGET_NRO)
    HAVE_NEON = 1
+   HAVE_DEKO3D ?= $(if $(wildcard $(LIBNX)/include/drako3d.h),1,0)
 
 # Windows MSVC 2010 x64
 else ifeq ($(platform), windows_msvc2010_x64)

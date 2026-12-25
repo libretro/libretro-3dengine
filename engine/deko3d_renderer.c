@@ -28,14 +28,83 @@
 #include <retro_miscellaneous.h>
 
 #include "math3d.h"
-/* Each console has a compiler of its own. The Switch 2's is not public:
- * its header has to be made with tools/gen_dksh.sh first. */
+/* Each console's GPU has code of its own. */
 #ifdef __SWITCH2__
 #include "shaders/mesh_drako_dksh.h"
 #else
 #include "shaders/mesh_dksh.h"
 #endif
 #include "../program.h"
+
+/* The library is the frontend's, which may not have it. This is every
+ * function of it called here: one added has to be added here too. */
+#define DK_REN_LIBRARY(F) \
+   F(dkCmdBufAddMemory) F(dkCmdBufBarrier) F(dkCmdBufBindBlendStates) \
+   F(dkCmdBufBindColorState) F(dkCmdBufBindColorWriteState) \
+   F(dkCmdBufBindDepthStencilState) F(dkCmdBufBindImageDescriptorSet) \
+   F(dkCmdBufBindRasterizerState) F(dkCmdBufBindRenderTargets) \
+   F(dkCmdBufBindSamplerDescriptorSet) F(dkCmdBufBindShaders) \
+   F(dkCmdBufBindTextures) F(dkCmdBufBindUniformBuffers) \
+   F(dkCmdBufBindVtxAttribState) F(dkCmdBufBindVtxBufferState) \
+   F(dkCmdBufBindVtxBuffers) F(dkCmdBufBlitImage) F(dkCmdBufClear) \
+   F(dkCmdBufClearColor) F(dkCmdBufClearDepthStencil) \
+   F(dkCmdBufCopyBufferToImage) F(dkCmdBufCreate) F(dkCmdBufDestroy) \
+   F(dkCmdBufDiscardDepthStencil) F(dkCmdBufDraw) F(dkCmdBufFinishList) \
+   F(dkCmdBufPushConstants) F(dkCmdBufSetScissors) F(dkCmdBufSetViewports) \
+   F(dkCmdBufSignalFence) F(dkFenceWait) F(dkImageDescriptorInitialize) \
+   F(dkImageInitialize) F(dkImageLayoutGetAlignment) F(dkImageLayoutGetSize) \
+   F(dkImageLayoutInitialize) F(dkMemBlockCreate) F(dkMemBlockDestroy) \
+   F(dkMemBlockGetCpuAddr) F(dkMemBlockGetGpuAddr) F(dkQueueCreate) \
+   F(dkQueueDestroy) F(dkQueueFlush) F(dkQueueSubmitCommands) \
+   F(dkQueueWaitIdle) F(dkSamplerDescriptorInitialize) F(dkShaderInitialize)
+
+#pragma weak dkCmdBufAddMemory
+#pragma weak dkCmdBufBarrier
+#pragma weak dkCmdBufBindBlendStates
+#pragma weak dkCmdBufBindColorState
+#pragma weak dkCmdBufBindColorWriteState
+#pragma weak dkCmdBufBindDepthStencilState
+#pragma weak dkCmdBufBindImageDescriptorSet
+#pragma weak dkCmdBufBindRasterizerState
+#pragma weak dkCmdBufBindRenderTargets
+#pragma weak dkCmdBufBindSamplerDescriptorSet
+#pragma weak dkCmdBufBindShaders
+#pragma weak dkCmdBufBindTextures
+#pragma weak dkCmdBufBindUniformBuffers
+#pragma weak dkCmdBufBindVtxAttribState
+#pragma weak dkCmdBufBindVtxBufferState
+#pragma weak dkCmdBufBindVtxBuffers
+#pragma weak dkCmdBufBlitImage
+#pragma weak dkCmdBufClear
+#pragma weak dkCmdBufClearColor
+#pragma weak dkCmdBufClearDepthStencil
+#pragma weak dkCmdBufCopyBufferToImage
+#pragma weak dkCmdBufCreate
+#pragma weak dkCmdBufDestroy
+#pragma weak dkCmdBufDiscardDepthStencil
+#pragma weak dkCmdBufDraw
+#pragma weak dkCmdBufFinishList
+#pragma weak dkCmdBufPushConstants
+#pragma weak dkCmdBufSetScissors
+#pragma weak dkCmdBufSetViewports
+#pragma weak dkCmdBufSignalFence
+#pragma weak dkFenceWait
+#pragma weak dkImageDescriptorInitialize
+#pragma weak dkImageInitialize
+#pragma weak dkImageLayoutGetAlignment
+#pragma weak dkImageLayoutGetSize
+#pragma weak dkImageLayoutInitialize
+#pragma weak dkMemBlockCreate
+#pragma weak dkMemBlockDestroy
+#pragma weak dkMemBlockGetCpuAddr
+#pragma weak dkMemBlockGetGpuAddr
+#pragma weak dkQueueCreate
+#pragma weak dkQueueDestroy
+#pragma weak dkQueueFlush
+#pragma weak dkQueueSubmitCommands
+#pragma weak dkQueueWaitIdle
+#pragma weak dkSamplerDescriptorInitialize
+#pragma weak dkShaderInitialize
 
 /* The most sync indices a frontend can have, the bits of its mask */
 #define DK_REN_MAX_SLOTS 32
@@ -1129,6 +1198,13 @@ static bool dk_ren_render(const struct render_frame *frame,
    iface->set_image(iface->handle, &image, &slot->slot_done);
    video_cb(RETRO_HW_FRAME_BUFFER_VALID, frame->width, frame->height, 0);
    return true;
+}
+
+bool renderer_deko3d_library(void)
+{
+#define DK_REN_THERE(name) && name
+   return true DK_REN_LIBRARY(DK_REN_THERE);
+#undef DK_REN_THERE
 }
 
 const struct renderer renderer_deko3d = {

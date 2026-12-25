@@ -120,6 +120,8 @@ extern const struct renderer renderer_d3d12;
 #endif
 #ifdef HAVE_DEKO3D
 extern const struct renderer renderer_deko3d;
+/* Whether the frontend has the deko3d library */
+bool renderer_deko3d_library(void);
 #endif
 #ifdef HAVE_METAL
 extern const struct renderer renderer_metal;

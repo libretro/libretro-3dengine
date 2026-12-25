@@ -101,12 +101,12 @@ This makes `3dengine_libretro.so`, `.dll` or `.dylib`, or for the Nintendo Switc
 | macOS | `make` | OpenGL, Metal |
 | iOS, tvOS | `make platform=ios-arm64` or `tvos-arm64` | OpenGL ES 2, Metal |
 | Android | `ndk-build` | OpenGL ES 2, Vulkan |
-| Nintendo Switch | `make platform=libnx` | OpenGL |
-| Nintendo Switch, deko3d | `make platform=libnx HAVE_DEKO3D=1` | OpenGL, deko3d |
+| Nintendo Switch | `make platform=libnx` | OpenGL, deko3d |
+| Nintendo Switch 2 | `make platform=libounce` | OpenGL ES 2, deko3d (drako3d) |
 
-The Makefile also has targets for webOS, Emscripten, Switch 2 and older versions of MSVC.
+The Makefile also has targets for webOS, Emscripten and older versions of MSVC.
 
-The Nintendo Switch build needs devkitPro's `switch-dev` and `switch-mesa` packages. It makes a library that RetroArch is linked with, and `HAVE_DEKO3D` has to be the same for both: RetroArch brings the deko3d library.
+The Nintendo Switch build needs devkitPro's `switch-dev` and `switch-mesa` packages and makes a library that RetroArch is linked with. The Switch 2 build needs libounce and makes a module that RetroArch loads. deko3d is built in where the SDK has its header; the library itself is RetroArch's, and in a RetroArch without it the core uses OpenGL.
 
 Options for `make`:
 
@@ -116,7 +116,7 @@ Options for `make`:
 
 ### Shaders
 
-`engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11, Direct3D 12, Metal and deko3d, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh`, `tools/gen_air.py` and `tools/gen_dksh.sh` and commit the result. The first needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`, the second `glslangValidator` and an old LLVM, the third deko3d's `uam`; a normal build needs none of them.
+`engine/shaders` has one set of GLSL sources for Vulkan, Direct3D 11, Direct3D 12, Metal and deko3d, and what is compiled from it. After changing a source, run `tools/gen_shaders.sh`, `tools/gen_air.py` and `tools/gen_dksh.sh` and commit the result. The first needs `glslangValidator`, `spirv-cross`, `fxc` and `dxc`, the second `glslangValidator` and an old LLVM, the third deko3d's `uam`, and `uam2` for `tools/gen_dksh.sh drako3d`, the Switch 2's; a normal build needs none of them.
 
 Metal gets AIR, the Apple Intermediate Representation, with no Metal source and none of Apple's tools in between: `tools/gen_air.py` translates the SPIR-V to it and writes the library Metal loads, for macOS 10.11, iOS 9, tvOS 9 and later. It explains where to get the LLVM. `tools/metal_test.c` draws the example files with it on a Mac and compares the frames with known ones; GitHub runs it on every push that changes the code. OpenGL and Direct3D 9 have shaders of their own, in `engine/gl_renderer.c` and `engine/shaders/mesh_hlsl.h`: change those along with the GLSL.
 

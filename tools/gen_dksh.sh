@@ -6,8 +6,8 @@
 # Needs uam, deko3d's shader compiler (https://github.com/devkitPro/uam),
 # for which UAM names the command.
 #
-# "gen_dksh.sh drako3d" makes mesh_drako_dksh.h for the Switch 2 instead,
-# with uam2 and the same sources.
+# "gen_dksh.sh drako3d" makes mesh_drako_dksh.h, for the Switch 2, instead,
+# with uam2 (https://github.com/ouncebrew/uam2) and the same sources.
 set -e
 
 case ${1:-deko3d} in
