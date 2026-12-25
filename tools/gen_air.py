@@ -16,8 +16,12 @@ llvmorg-3.5.2, with a compiler of today:
 
    cmake llvm -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD= \\
       -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \\
-      -DCMAKE_CXX_FLAGS="-std=c++11 -w -fpermissive -include cstdint"
+      -DCMAKE_CXX_FLAGS="-std=c++11 -w -fpermissive -include cstdint" \\
+      -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG"
    make opt
+
+Not optimized: GCC 13 and clang 18 make of that source at -O2 an opt that
+no longer folds constants, and main() below refuses one that does not.
 """
 
 import hashlib
@@ -738,6 +742,8 @@ def metallib(functions, platform):
         entries += sized(tag(b"NAME", name.encode() + b"\0")
             + tag(b"TYPE", bytes([stage]))
             + tag(b"HASH", hashlib.sha256(blob).digest())
+            # the size of the function's bitcode, as Apple's metallib has it
+            + tag(b"MDSZ", struct.pack("<Q", len(blob)))
             + tag(b"OFFT", struct.pack("<3Q", len(public), len(private),
                                        len(code)))
             + tag(b"VERS", struct.pack("<4H", 1, 8, 1, 1)) + b"ENDT", 4)
@@ -772,6 +778,13 @@ def main():
                            "..", "engine", "shaders")
     if not os.environ.get("OPT"):
         fail("OPT has to name the opt of LLVM 3.5")
+    probe = subprocess.run(
+        (os.environ["OPT"], "-instcombine", "-S"), stdout=subprocess.PIPE,
+        input=b"define float @f() {\n  %a = fsub float 60.5, 1280.0\n"
+              b"  ret float %a\n}\n").stdout
+    if b"ret float -1.219500e+03" not in probe:
+        fail("this opt does not fold constants: build it without "
+             "optimization, as said above")
     spirv   = {}
     with tempfile.TemporaryDirectory() as temp:
         for name in ("mesh.vert", "mesh.frag"):
