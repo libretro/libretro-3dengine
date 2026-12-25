@@ -637,11 +637,18 @@ static bool try_hw_context(const struct hw_context *context)
       hw_render.depth              = true;
       hw_render.bottom_left_origin = true;
    }
+   /* Everything stays loaded when the frontend restarts its video. Not
+    * with Direct3D and deko3d, whose devices it does not keep. */
 #ifdef HAVE_METAL
-   /* Everything stays loaded when the frontend restarts its video */
    if (context->renderer == &renderer_metal)
       hw_render.cache_context = true;
 #endif
+#ifdef HAVE_VULKAN
+   if (context->renderer == &renderer_vk)
+      hw_render.cache_context = true;
+#endif
+   if (context->renderer == &renderer_gl)
+      hw_render.cache_context = true;
 
    if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render))
       return false;
